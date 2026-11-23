@@ -15,7 +15,7 @@ from ao_core.stats import PsfMetadata, compute_psf_stats
 from .._units import quantity_value, unit_string
 from ..persistence import SimulationStore
 from . import schema
-from .config import add_runtime_derived_options
+from .config import _split_simulation_name, add_runtime_derived_options
 from .validation import (
     resolve_simulation_payload_for_load,
     upgrade_setup_peak_method,
@@ -114,7 +114,7 @@ def _create_simulation(simulation_name: str) -> Simulation:
     """Instantiate a Simulation implementation.
 
     Args:
-        simulation_name: Canonical class path or ao-predict short name.
+        simulation_name: Canonical class path or short name, optionally followed by [selector].
 
     Returns:
         Instantiated simulation object.
@@ -122,9 +122,7 @@ def _create_simulation(simulation_name: str) -> Simulation:
     Raises:
         ValueError: If the name/path cannot be resolved.
     """
-    spec = simulation_name.strip()
-    if not spec:
-        raise ValueError("simulation name must be a non-empty class path.")
+    spec, _ = _split_simulation_name(simulation_name)
 
     # Canonical path mode supports internal and external simulations.
     if ":" in spec or "." in spec:
@@ -134,7 +132,7 @@ def _create_simulation(simulation_name: str) -> Simulation:
     # Short-name mode is limited to ao_predict simulations:
     # e.g. "Tiptop" -> "ao_predict.simulation.tiptop:TiptopSimulation"
     short = spec
-    class_name = f"{short}Simulation"
+    class_name = f"{short[0].upper()}{short[1:]}Simulation"
     module_name = f"ao_predict.simulation.{short.lower()}"
     class_path = f"{module_name}:{class_name}"
     try:
@@ -145,6 +143,19 @@ def _create_simulation(simulation_name: str) -> Simulation:
             f"Expected ao-predict short form like 'Tiptop' or canonical class path."
         ) from exc
     return cls()
+
+
+def prepare_simulation_payload(simulation: Simulation, simulation_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Compose simulation settings, then declare diagnostics using the completed payload."""
+    _, selector = _split_simulation_name(simulation_cfg.get("name", simulation.name))
+    if selector is not None and not simulation.accepts_name_selector:
+        raise ValueError(f"{simulation.name} does not accept a simulation name selector: {selector!r}.")
+    base = _prepare_base_simulation_payload(simulation)
+    payload = dict(simulation.prepare_simulation_payload(base, simulation_cfg))
+    level = payload.get(schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL, schema.DIAGNOSTICS_LEVEL_NONE)
+    if level != schema.DIAGNOSTICS_LEVEL_NONE:
+        payload[schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS] = simulation.prepare_diagnostic_fields(payload)
+    return payload
 
 
 def create_simulation_from_config(simulation_cfg: Mapping[str, Any]) -> tuple[Simulation, dict[str, Any]]:
@@ -173,13 +184,12 @@ def create_simulation_from_config(simulation_cfg: Mapping[str, Any]) -> tuple[Si
         raise ValueError("simulation.name must be provided as a non-empty string.")
 
     simulation = _create_simulation(simulation_name)
-    base_simulation_payload = _prepare_base_simulation_payload(simulation)
-    simulation_payload = simulation.prepare_simulation_payload(
-        base_simulation_payload,
-        simulation_cfg,
-    )
+    simulation_payload = prepare_simulation_payload(simulation, simulation_cfg)
     _check_simulation_payload(simulation, simulation_payload)
     simulation.load_simulation_payload(simulation_payload)
+    # The file format uses float32 when precision is absent.
+    if simulation.dtype != np.float32:
+        simulation_payload.setdefault(schema.KEY_SIMULATION_PRECISION, simulation.dtype.name)
     return simulation, simulation_payload
 
 

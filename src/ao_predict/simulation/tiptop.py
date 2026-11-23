@@ -22,6 +22,7 @@ from .base import BaseSimulationSetup, PsfParameters
 from .helpers import r0_to_seeing
 from .interfaces import SimulationContext, SimulationSetup
 from .tiptop_config_backed import (
+    ActiveNgs,
     TiptopConfigBackedSimulation,
     _format_ini_array,
     _serialize_parser,
@@ -194,23 +195,24 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
             setup: Bound typed setup object for this simulation instance.
 
         Returns:
-            Runtime scratch mapping containing the effective TIPTOP parser.
+            Runtime mapping containing the active NGS and effective TIPTOP parser.
 
         Raises:
             TypeError: If ``setup`` is not ``TiptopSetup``.
             ValueError: If runtime INI updates require missing or invalid
                 inputs.
         """
-        del index
         if not isinstance(setup, TiptopSetup):
             raise TypeError("TiptopSimulation setup must be TiptopSetup.")
+        runtime = super()._create_runtime_context(index, options, setup)
         # Per-simulation INI edits must not mutate the shared base parser.
         parser = deepcopy(self.base_config.parser)
         self._update_atmosphere_in_ini(parser, options, setup)
         self._update_science_in_ini(parser, options, setup)
         self._update_lgs_in_ini(parser, setup)
-        self._update_ngs_in_ini(parser, options, setup)
-        return {self.KEY_RUNTIME_EFFECTIVE_PARSER: parser}
+        self._update_ngs_in_ini(parser, runtime["active_ngs"], setup)
+        runtime[self.KEY_RUNTIME_EFFECTIVE_PARSER] = parser
+        return runtime
 
     def _update_atmosphere_in_ini(
         self,
@@ -258,26 +260,11 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
     def _update_ngs_in_ini(
         self,
         parser: ConfigParser,
-        options: Mapping[str, Any],
+        active_ngs: ActiveNgs,
         setup: TiptopSetup,
     ) -> None:
-        """Apply active-NGS geometry and photon updates."""
-        required_ngs_keys = (
-            schema.KEY_OPTION_NGS_R,
-            schema.KEY_OPTION_NGS_THETA,
-            schema.KEY_OPTION_NGS_MAGNITUDE,
-        )
-        if not all(key in options for key in required_ngs_keys):
-            return
-        if schema.KEY_OPTION_NGS_USED not in options:
-            raise ValueError(
-                "Missing required runtime option 'ngs_used' while applying NGS per-simulation overrides. "
-                "Call runner.prepare_options_payload(...) (or api.init_dataset(...)) so core derives runtime fields first."
-            )
-
-        ngs_magnitude = quantity_value(options[schema.KEY_OPTION_NGS_MAGNITUDE], u.mag, label="options.ngs_magnitude", dtype=float).reshape(-1)
-        ngs_used = np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1)
-        if not np.any(ngs_used):
+        """Write the selected stars' positions and detector photon counts to the row INI."""
+        if active_ngs.r.size == 0:
             return
         low_order_detector = DetectorConfig.low_order_from_ini(parser)
         photometry = self._get_ngs_photometry_config(
@@ -288,15 +275,10 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
         )
 
         if parser.has_section("sources_LO"):
-            self._write_source_geometry_fields(
-                parser,
-                "sources_LO",
-                quantity_value(options[schema.KEY_OPTION_NGS_R], u.arcsec, label=schema.KEY_OPTION_NGS_R)[ngs_used] * u.arcsec,
-                quantity_value(options[schema.KEY_OPTION_NGS_THETA], u.deg, label=schema.KEY_OPTION_NGS_THETA)[ngs_used] * u.deg,
-            )
+            self._write_source_geometry_fields(parser, "sources_LO", active_ngs.r, active_ngs.theta)
 
         photons_per_frame = magnitudes_to_photons_per_frame(
-            ngs_magnitude[ngs_used] * u.mag,
+            active_ngs.magnitude,
             photometry,
         )
         if parser.has_section("sensor_LO"):
@@ -305,7 +287,7 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
             )
             if "NumberLenslets" in parser["sensor_LO"]:
                 parser["sensor_LO"]["NumberLenslets"] = _format_ini_array(
-                    np.full((int(np.sum(ngs_used)),), photometry.n_channels, dtype=float)
+                    np.full((active_ngs.r.size,), photometry.n_channels, dtype=float)
                 )
 
     # Runtime lifecycle

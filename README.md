@@ -11,8 +11,8 @@ those models for bounded physical prediction and aggregate evaluation.
 ## Installation
 
 To install AO Predict from a local checkout, install AO Core from its
-GitHub repository first. If `hybrid-ao-psf` is unavailable from your package
-index, install it from a sibling checkout as well:
+GitHub repository first. AO Predict requires Hybrid AO PSF 0.2.0 or later.
+If your package index lacks that version, install a compatible sibling checkout:
 
 ```bash
 python -m pip install --force-reinstall --no-deps "git+https://github.com/nvnunes/ao-core.git"

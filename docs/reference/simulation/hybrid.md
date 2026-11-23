@@ -1,55 +1,65 @@
 # Hybrid Simulation
 
-`HybridSimulation` is AO Predict's dataset adapter over Hybrid AO PSF. Supply
-the science HO PSF and NGS metric interpolator paths through
-`SimulationConfig.specific_fields`. The INI selected by `config_path` sets
-`[hybrid] LOModel`, which defaults to `mastsel`. MASTSEL supports
-`non_psd_policy` of `error` or `clip`. With `LOModel = e2e-calibrated`,
-`[inputs]` supplies the four fitted model paths and `NGSMetricsPath` must
-match the simulation's NGS metric interpolator. See the
-[Python API guide](../../api.md#hybrid-interpolation-inputs) for an AO Predict
-configuration example and the [Hybrid AO PSF project](https://github.com/nvnunes/hybrid-ao-psf)
-for the standalone engine and artifact API.
+`HybridSimulation` runs a Hybrid AO PSF configuration for each dataset row.
+Supply `config_path` in the [simulation configuration](../../api.md#hybrid-model-configuration).
+Hybrid resolves and validates model inputs and declares the scientific diagnostics for the selected level.
+The execution contract is version 0.0.3. Completed older results remain available through the analysis API.
 
-Downstream subclasses can attach a covariance correction through the existing
-resolved-input seam without overriding execution:
+AO Predict passes each row’s selected atmospheric profile, effective Fried
+parameter, reference wavelength and observation to the bound MASTSEL model. Hybrid constructs
+the effective native INI for the row. Instrument adapters can override
+`_resolve_atmosphere()` to supply a different physical atmosphere.
 
-```python
-from dataclasses import replace
+E2E-Calibrated uses the atmosphere represented by the calibration selected in its
+INI. HO PSF-Driven uses the atmospheric profile in its INI. Dataset initialization
+rejects explicit `setup.atm_profiles`, `r0`, `seeing` and `atm_profile_id` for
+these two models, even for a single row. An explicit `setup.atm_wavelength`
+must match the fixed INI atmosphere. All three models accept a per-row
+`zenith_angle`.
 
-from ao_predict import HybridSimulation
-from hybrid_ao_psf import HybridCtotCorrection
+During preparation the parent records the INI text and its resolved path.
+Hybrid records the model selected by `simulation.name` in `/simulation/lo_model`.
+Use `hybrid[ho-psf-driven]` for HO PSF-Driven, `hybrid[e2e-calibrated]` for E2E-Calibrated, or `hybrid` for the MASTSEL default.
+The same suffix works on a fully qualified simulation class path.
+Preparation also records `/simulation/prediction_inputs_checksum`. Execution
+checks the saved adapter version and compares the current inputs with that
+checksum before running a pending or failed row.
+Loading calls `load_model_configuration(lo_model, ini)` with the embedded INI
+and optional precision, then constructs one model with `load_model()`. Relative fitted inputs resolve against the original INI
+directory even when the INI itself has been removed.
 
+An instrument adapter can override `_customize_model(model, simulation_payload)`
+to wrap the model’s science source or attach a `HybridCtotCorrection`. Return
+the configured model. MASTSEL observations carry the setup's effective
+zeropoint. HO PSF-Driven provides the fixed zeropoint used for both default
+magnitude conversion and prediction. Rows in a bound setup reuse the model. Override `_build_request(context)` to adjust
+per-row observation values while preserving the active stars and their order.
 
-class ScaledHybridSimulation(HybridSimulation):
-    def _resolve_hybrid_inputs(self, context):
-        resolved = super()._resolve_hybrid_inputs(context)
-        return replace(
-            resolved,
-            lo_model=replace(
-                resolved.lo_model,
-                ctot_correction=HybridCtotCorrection(
-                    apply=lambda ctot, context: 2 * ctot,
-                ),
-            ),
-        )
-```
-
-Downstream adapters can record dataset metadata in
-`prepare_simulation_payload()`.
-See Hybrid AO PSF for the callback's wavefront units, numerical context,
-and return contract.
+Hybrid accepts `name`, `base_path`, `config_path`, `precision` and
+`diagnostics_level` in the simulation request. An instrument adapter consumes
+its additional settings before calling the parent `prepare_simulation_payload()`
+and appends the resulting metadata to the returned payload. After that method
+returns, the runner calls
+`prepare_diagnostic_fields(payload)` for enabled diagnostics. Override
+`_extend_hybrid_diagnostic_field_specs(level)` and
+`_extend_hybrid_diagnostics(context)` together to declare and populate
+additional fields. See Hybrid AO PSF for the correction callback's wavefront
+units and return contract.
 
 AO Predict passes the requested diagnostic level to Hybrid AO PSF and saves
 the fields that Hybrid declares. The full angular covariance is
 `/diagnostics/covariance/ctot`. MASTSEL diagnostics use
 `/diagnostics/mastsel`, with one `frame_rate` per observation.
 Per-star values follow the batch's NGS slot order and have `NaN` in inactive
-slots. `/diagnostics/hybrid/ngs_used` records that slot mask. Debug adds
+slots. AO Predict reads the mask from the option row during alignment and
+saves it as `/diagnostics/hybrid/ngs_used`. Debug adds
 `/diagnostics/psfs_ho` and the model's detailed fields. E2E-Calibrated
 stores reconstructor matrices in per-star, two-axis blocks so the same
 NGS slot mask applies to the matrix fields.
 
-::: ao_predict.simulation.hybrid.HybridSimulation
+Hybrid declares debug fields before any row runs. HO PSF-Driven physical
+diagnostics retain float64 at either PSF precision. In numerical mode a mixed
+batch stores the retained displacement samples first and fills the unused
+frames of shorter histories with NaNs.
 
-::: ao_predict.simulation.hybrid.HybridResolvedInputs
+::: ao_predict.simulation.hybrid.HybridSimulation

@@ -85,7 +85,8 @@ git config core.hooksPath .githooks
 `test_simulation_precision.py` checks float32/float64 Hybrid execution across
 two separately resumed rows, PSFs/statistics/metadata/floating diagnostics, INI
 and explicit overrides, conflicting configuration rejection and analysis with
-provider files unavailable. Nonfloating diagnostics keep their declared types.
+provider files unavailable. Hybrid declaration tests also cover fixed float64
+physical diagnostics at float32 PSF precision and nonfloating field types.
 The persistence and generic simulation suites retain unconfigured non-Hybrid
 default and failed-row behavior. Training/model precision remains separate.
 

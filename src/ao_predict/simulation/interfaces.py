@@ -5,10 +5,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Mapping
+from typing import Any, ClassVar, Mapping
 
 import numpy as np
 from astropy import units as u
+
+from . import schema
 
 
 # Status model
@@ -132,32 +134,25 @@ class SimulationContext:
 class Simulation(ABC):
     """Abstract simulation interface used by ao-predict runners.
 
-    Lifecycle (init path):
-    1. `prepare_simulation_payload(...)`
-    2. `prepare_setup_payload(...)`
-    3. `prepare_options_payload(...)`
+    During initialization the runner prepares the simulation payload, obtains
+    enabled diagnostics through ``prepare_diagnostic_fields(payload)``, then
+    validates and loads the simulation. Setup and option preparation can use
+    the bound simulation state. File-backed implementations read their inputs
+    during preparation and validation. Keep the active model intact while
+    preparing or validating another candidate dataset.
 
-    Lifecycle (run/retry path):
-    1. `load_simulation_payload(...)`
-    2. `load_setup_payload(...)`
-    3. for each simulation:
-       `create(...)` -> `run(...)` -> `finalize(...)` -> `build_extra_stats(...)`
+    During execution the runner validates the stored simulation and setup,
+    calls their load hooks, then calls ``create``, ``run``, ``finalize`` and
+    ``build_extra_stats`` for each row. Load hooks bind reusable engine state.
+    Row-specific inputs and intermediate results belong to the row context.
 
-    Implementers should keep `prepare_*` / `validate_*` methods focused on
-    payload construction and validation. Avoid external I/O, simulator runs,
-    and mutable runtime state changes in those methods; keep runtime state
-    changes in `create/run/finalize`.
-
-    Implementation pattern:
-    - `prepare_*`: build payloads (prefer base `_build_*` helpers when available).
-    - `validate_*`: call `super()` first, then apply subclass-specific checks.
-    - `load_*`: perform subclass-specific deserialization and binding. For
-      setup loading, prefer base `_load_base_setup_payload(...)` plus optional
-      subclass post-processing.
+    Classes that interpret a bracketed selector in ``simulation.name`` must
+    set ``accepts_name_selector`` and consume the selector during preparation.
     """
 
     _NAME: str = ""
     _VERSION: str = ""
+    accepts_name_selector: ClassVar[bool] = False
 
     @property
     def name(self) -> str:
@@ -223,10 +218,19 @@ class Simulation(ABC):
             simulation_cfg: Raw simulation section from API/CLI config.
 
         Returns:
-            Complete persisted mapping for ``/simulation``. Implementations
-            should start from ``base_simulation_payload`` and add only
-            simulation-specific fields.
+            Simulation settings, including the fields inherited from
+            ``base_simulation_payload``. The runner adds diagnostic declarations
+            after the complete settings are available.
         """
+
+    def prepare_diagnostic_fields(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return diagnostic field declarations for the completed simulation settings.
+
+        Called for enabled diagnostics after all payload preparation overrides
+        have returned. Direct implementations can supply their declarations in
+        the payload. BaseSimulation derives them from the final settings.
+        """
+        return payload[schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS]
 
     @abstractmethod
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:

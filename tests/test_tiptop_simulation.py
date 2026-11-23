@@ -48,6 +48,7 @@ def test_tiptop_config_roundtrip(tmp_path: Path):
     assert "base_config" in simulation_payload
     assert isinstance(simulation_payload["base_config"], str)
     assert simulation_payload["base_config"] == _ini_text()
+    assert simulation_payload["config_source_path"] == str(ini_path.resolve())
 
     sim.load_simulation_payload(simulation_payload)
     assert sim._base_config is not None
@@ -214,6 +215,10 @@ def test_tiptop_create_context(tmp_path: Path):
     # Pixel scale remains whatever is defined in the base INI for generic TIPTOP behavior.
     assert float(ctx.runtime["effective_parser"]["sensor_science"]["PixelScale"]) == pytest.approx(8.8, abs=1e-4)
     # NGS overrides keep only active stars and compute LO photons from ngs_magnitude.
+    selected = ctx.runtime["active_ngs"]
+    np.testing.assert_array_equal(selected.r, [10, 20] * u.arcsec)
+    np.testing.assert_array_equal(selected.theta, [0, 180] * u.deg)
+    np.testing.assert_array_equal(selected.magnitude, [0, 14] * u.mag)
     assert ctx.runtime["effective_parser"]["sources_LO"]["Zenith"] == "[10,20]"
     assert ctx.runtime["effective_parser"]["sources_LO"]["Azimuth"] == "[0,180]"
     np.testing.assert_array_equal(ctx.options["ngs_used"], np.array([True, False, True]))
@@ -240,6 +245,16 @@ def test_tiptop_create_context(tmp_path: Path):
         np.fromstring(ctx.runtime["effective_parser"]["atmosphere"]["WindDirection"].strip("[]"), sep=","),
         np.array([10.0, 50.0, 90.0]),
     )
+
+    # An empty selection retains the configured low-order sources.
+    empty = sim.create(4, {**options, "ngs_used": np.zeros(3, dtype=bool)})
+    absent = sim.create(5, {k: v for k, v in options.items() if not k.startswith("ngs_")})
+    for context in (empty, absent):
+        stars = context.runtime["active_ngs"]
+        np.testing.assert_array_equal(stars.r, [] * u.arcsec)
+        np.testing.assert_array_equal(stars.theta, [] * u.deg)
+        np.testing.assert_array_equal(stars.magnitude, [] * u.mag)
+        assert context.runtime["effective_parser"]["sources_LO"]["Zenith"] == "[1.0]"
 
 
 def test_tiptop_validate_setup_payload_does_not_rebind_loaded_setup(tmp_path: Path):

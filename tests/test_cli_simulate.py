@@ -330,6 +330,53 @@ class TiptopSimulation(Simulation):
         return normalize_psf_pixel_sum(np.asarray(psfs, dtype=np.float32))
 
 
+class DiagnosticSimulation(TiptopSimulation):
+    """Direct Simulation implementation with declarations supplied by the request."""
+
+    _NAME = ""
+
+    def prepare_simulation_payload(self, base_simulation_payload, simulation_cfg):
+        payload = super().prepare_simulation_payload(base_simulation_payload, simulation_cfg)
+        payload["diagnostics_level"] = simulation_cfg["diagnostics_level"]
+        payload["diagnostic_fields"] = simulation_cfg["diagnostic_fields"]
+        return payload
+
+    def finalize(self, context):
+        super().finalize(context)
+        context.result.diagnostics = {"science/value": np.ones(3, dtype=np.float32) * u.mas}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_direct_simulation_resumes_with_flat_and_nested_diagnostic_specs(tmp_path, monkeypatch, nested):
+    dataset, config_yaml = _prepare_cli_paths(tmp_path)
+    config = yaml.safe_load(config_yaml.read_text(encoding="utf-8"))
+    spec = {"dtype": "float32", "shape": ["num_sci"], "unit": "mas"}
+    flat = {"science/value": spec}
+    tree = {"science": {"value": spec}}
+    config["simulation"].update({
+        "name": DiagnosticSimulation().name, "diagnostics_level": "validation",
+        "diagnostic_fields": tree if nested else flat,
+    })
+    config_yaml.write_text(yaml.safe_dump(config), encoding="utf-8")
+    _cli_init_dataset(monkeypatch, config_yaml, dataset)
+
+    request = cli._load_init_request(str(config_yaml), str(dataset))
+    sim_api.validate_dataset_matches_request(dataset, request)
+    config["simulation"]["diagnostic_fields"] = flat if nested else tree
+    config_yaml.write_text(yaml.safe_dump(config), encoding="utf-8")
+    request = cli._load_init_request(str(config_yaml), str(dataset))
+    summary = sim_api.resume_simulations(dataset, expected_request=request)
+    assert summary.succeeded == 3
+    with h5py.File(dataset) as results:
+        np.testing.assert_array_equal(results["diagnostics/science/value"], np.ones((3, 3)))
+
+    spec["unit"] = "arcsec"
+    config_yaml.write_text(yaml.safe_dump(config), encoding="utf-8")
+    changed = cli._load_init_request(str(config_yaml), str(dataset))
+    with pytest.raises(sim_api.DatasetConfigMismatchError, match="science/value/unit"):
+        sim_api.validate_dataset_matches_request(dataset, changed)
+
+
 def test_cli_simulate_init_and_run(tmp_path: Path, monkeypatch):
     dataset_path, config_yaml = _prepare_cli_paths(tmp_path)
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)

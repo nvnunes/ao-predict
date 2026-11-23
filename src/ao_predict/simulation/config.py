@@ -12,6 +12,7 @@ It also converts table/broadcast options into the canonical columnar
 from __future__ import annotations
 
 import math
+import re
 from typing import Mapping
 
 import numpy as np
@@ -34,6 +35,14 @@ from .validation import (
     validate_atm_profile_ids,
     validate_options_payload_core,
 )
+
+
+def _split_simulation_name(name: str) -> tuple[str, str | None]:
+    """Split a short name or class path from its optional bracketed selector."""
+    match = re.fullmatch(r"([^\s\[\]]+)(?:\[([^\s\[\]]+)\])?", name.strip())
+    if match is None:
+        raise ValueError(f"Invalid simulation name {name!r}. Use 'name' or 'name[selector]'.")
+    return match[1], match[2]
 
 
 # Primitive option value parsing helpers
@@ -498,7 +507,7 @@ def _finalize_options(
             raise ValueError(f"{key} must have length N={n}.")
         if np.all(np.isnan(arr)):
             continue
-        if np.any(np.isnan(arr)):
+        if key != schema.KEY_OPTION_R0 and np.any(np.isnan(arr)):
             raise ValueError(f"{key} has missing values after applying options precedence.")
         if key == schema.KEY_OPTION_ATM_PROFILE_ID:
             if not np.all(np.equal(arr, np.round(arr))):

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from configparser import ConfigParser
+from configparser import ConfigParser, MissingSectionHeaderError
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import h5py
 import hybrid_ao_psf
 import numpy as np
 import pytest
+from ao_core.photometry import WFSPhotometryConfig, magnitudes_to_photons_per_frame
 from ao_core.stats import PsfMetadata
 from astropy import units as u
 from hybrid_ao_psf import (
@@ -33,21 +35,23 @@ from ao_predict import (
 from ao_predict.analysis import load_analysis_dataset
 from ao_predict.persistence import SimulationStore
 from ao_predict.simulation import schema
+from ao_predict.simulation.config import add_runtime_derived_options
 from ao_predict.simulation.hybrid import (
-    HybridResolvedInputs,
     HybridSetup,
     HybridSimulation,
-    _hybrid_payload_for_request_match,
     _slot_aligned,
 )
 from ao_predict.simulation.runner import (
     _populate_result_stats,
     create_simulation_from_config,
+    create_simulation_from_payload,
+    prepare_simulation_payload,
 )
 
 
 def _ini_text() -> str:
     return (
+        "[hybrid]\nscience_psf_file=science.pkl\nngs_metric_file=ngs.pkl\n"
         "[telescope]\nZenithAngle=20\nTelescopeDiameter=8.0\n"
         "[atmosphere]\nWavelength=500e-9\nr0_Value=0.16\nSeeing=0.6\nL0=25.0\n"
         "Cn2Heights=[0,5000]\nCn2Weights=[0.6,0.4]\nWindSpeed=[5,10]\nWindDirection=[0,90]\n"
@@ -89,17 +93,100 @@ def _simulation_payload(tmp_path: Path, *, diagnostics_level: str | None = None)
     simulation_cfg = {
         "base_path": str(tmp_path),
         "config_path": ini_path.name,
-        "science_ho_psf_interpolator_path": science_path.name,
-        "ngs_ho_metric_interpolator_path": ngs_path.name,
     }
     if diagnostics_level is not None:
         simulation_cfg["diagnostics_level"] = diagnostics_level
     return dict(
-        sim.prepare_simulation_payload(
-            _base_payload(sim),
+        prepare_simulation_payload(
+            sim,
             simulation_cfg,
         )
     )
+
+
+def test_diagnostic_fields_follow_subclass_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ao_predict.simulation import tiptop_config_backed
+
+    class DoublePrecisionHybrid(HybridSimulation):
+        def prepare_simulation_payload(self, base_simulation_payload, simulation_cfg):
+            payload = super().prepare_simulation_payload(base_simulation_payload, simulation_cfg)
+            payload["precision"] = "float64"
+            return payload
+
+    ini, science, ngs = _write_hybrid_inputs(tmp_path)
+    parsed = []
+    parse_ini = tiptop_config_backed.parse_ini
+
+    def count_parse(text):
+        parsed.append(text)
+        return parse_ini(text)
+
+    monkeypatch.setattr(tiptop_config_backed, "parse_ini", count_parse)
+    payload = prepare_simulation_payload(DoublePrecisionHybrid(), {
+        "config_path": str(ini),
+        "precision": "float32",
+        "diagnostics_level": "validation",
+    })
+    assert parsed == [_ini_text()]
+    assert payload["diagnostic_fields"]["covariance/ctot"]["dtype"] == "float64"
+
+
+def test_batch_declarations_preserve_hybrid_physical_precision(tmp_path, monkeypatch):
+    ini, science, _ = _write_hybrid_inputs(tmp_path)
+    config = replace(
+        hybrid_ao_psf.load_model_configuration("mastsel", ini, dtype="float32"),
+        lo_model=hybrid_ao_psf.LowOrderModel.HO_PSF_DRIVEN,
+        ngs_psf_file=science,
+        noise_model="numerical",
+    )
+    sim = HybridSimulation()
+    monkeypatch.setattr(sim, "_load_model_configuration", lambda payload: config)
+    fields = sim.prepare_diagnostic_fields({"precision": "float32", "diagnostics_level": "debug"})
+    assert fields["covariance/ctot"]["dtype"] == "float32"
+    history = fields["ho_psf_driven/displacement_distribution/noise_displacements"]
+    assert history["dtype"] == "float64"
+    assert history["shape"] == [2**20, 2]
+
+
+def test_preparing_another_ini_preserves_loaded_simulation(tmp_path: Path) -> None:
+    sim = HybridSimulation()
+    initial = _simulation_payload(tmp_path)
+    sim.load_simulation_payload(initial)
+    model, config, dtype = sim._model, sim.base_config, sim.dtype
+    candidate = tmp_path / "second.ini"
+    candidate.write_text(_ini_text().replace("ZenithAngle=20", "ZenithAngle=40"), encoding="utf-8")
+    settings = {"config_path": str(candidate), "precision": "float64"}
+    payload = prepare_simulation_payload(sim, settings)
+    assert payload["base_config"] == candidate.read_text(encoding="utf-8")
+    assert sim.base_config is config and sim._model is model and sim.dtype == dtype
+
+    candidate.write_text("invalid INI", encoding="utf-8")
+    with pytest.raises(MissingSectionHeaderError):
+        prepare_simulation_payload(sim, settings)
+    assert sim.base_config is config and sim._model is model and sim.dtype == dtype
+    assert sim.base_config_text == initial["base_config"]
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("Hybrid", hybrid_ao_psf.DEFAULT_LO_MODEL),
+    ("hybrid[mastsel]", "mastsel"),
+    ("Hybrid[e2e-calibrated]", "e2e-calibrated"),
+    ("ao_predict.simulation.hybrid:HybridSimulation[e2e-calibrated]", "e2e-calibrated"),
+])
+def test_preparation_records_model_from_simulation_name(tmp_path, name, expected, monkeypatch):
+    ini = tmp_path / "model.ini"
+    ini.write_text("[telescope]\nTelescopeDiameter=8", encoding="utf-8")
+    sim = HybridSimulation()
+    configuration = Mock(spec=hybrid_ao_psf.HybridConfiguration)
+    configuration.prediction_inputs_checksum.return_value = "a" * 64
+    loader = Mock(return_value=configuration)
+    monkeypatch.setattr(sim, "_load_model_configuration", loader)
+    payload = sim.prepare_simulation_payload(_base_payload(sim), {"name": name, "config_path": str(ini)})
+    assert loader.call_args.args[0]["lo_model"] == expected
+    assert payload["prediction_inputs_checksum"] == "a" * 64
+    assert payload["lo_model"] == expected
+    assert payload["name"] == sim.name
+    assert sim._model is None
 
 
 def test_hybrid_exports_and_short_name_resolution() -> None:
@@ -109,21 +196,28 @@ def test_hybrid_exports_and_short_name_resolution() -> None:
     assert simulation.HybridSimulation is HybridSimulation
 
 
-def test_hybrid_short_name_resolves_through_public_config_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["Hybrid", "hybrid[mastsel]", "ao_predict.simulation.hybrid:HybridSimulation[mastsel]"])
+def test_hybrid_name_resolves_through_public_config_path(tmp_path: Path, name: str) -> None:
     ini_path, science_path, ngs_path = _write_hybrid_inputs(tmp_path)
 
     sim, payload = create_simulation_from_config(
         {
-            "name": "Hybrid",
+            "name": name,
             "base_path": str(tmp_path),
             "config_path": ini_path.name,
-            "science_ho_psf_interpolator_path": science_path.name,
-            "ngs_ho_metric_interpolator_path": ngs_path.name,
         }
     )
 
     assert isinstance(sim, HybridSimulation)
     assert payload["name"] == sim.name
+    assert payload["lo_model"] == "mastsel"
+    assert isinstance(create_simulation_from_payload(payload)._model, hybrid_ao_psf.MastselModel)
+
+
+@pytest.mark.parametrize("name", ["Hybrid[]", "Hybrid[mastsel", "Hybrid[mastsel]extra"])
+def test_invalid_selector_syntax(name):
+    with pytest.raises(ValueError, match="Invalid simulation name"):
+        create_simulation_from_config({"name": name})
 
 
 def test_hybrid_payload_lifecycle_resolves_and_loads_interpolators(tmp_path: Path) -> None:
@@ -134,42 +228,109 @@ def test_hybrid_payload_lifecycle_resolves_and_loads_interpolators(tmp_path: Pat
     assert payload["diagnostics_level"] == "none"
     assert "diagnostic_fields" not in payload
     assert schema.KEY_SIMULATION_META_FIELDS not in payload
-    assert Path(str(payload["science_ho_psf_interpolator_path"])).is_absolute()
-    assert Path(str(payload["ngs_ho_metric_interpolator_path"])).is_absolute()
+    assert payload["config_source_path"] == str(tmp_path / "mastsel.ini")
+    assert "precision" not in payload
+    assert "model_overrides" not in payload
 
     sim.validate_simulation_payload(payload)
     sim.load_simulation_payload(payload)
 
-    assert sim.science_ho_psf_interpolator.psf_shape == (5, 5)
-    assert set(sim.ngs_ho_metric_interpolator.metric_names) == {"ee", "fwhm", "sr"}
+    assert sim._model.science_psfs.psf_shape == (5, 5)
+    assert set(sim._model.ngs_metrics.metric_names) == {"ee", "fwhm", "sr"}
 
 
-def test_hybrid_payload_persists_non_psd_policy_and_defaults_legacy_payload(
+def test_validation_rejects_replaced_prediction_library(tmp_path):
+    sim = HybridSimulation()
+    payload = _simulation_payload(tmp_path)
+    sim.validate_simulation_payload(payload)
+    # Replace the library with a valid one at the same path and a different precision.
+    save_psf_interpolator(
+        build_psf_interpolator(_science_samples(), dtype="float64"),
+        tmp_path / "science.pkl",
+        overwrite=True,
+    )
+    with pytest.raises(ValueError, match="prediction inputs have changed"):
+        sim.validate_simulation_payload(payload)
+
+
+def test_instrument_consumes_its_inputs_and_loads_its_own_metadata(tmp_path):
+    class InstrumentHybrid(HybridSimulation):
+        def prepare_simulation_payload(self, base_simulation_payload, simulation_cfg):
+            settings = dict(simulation_cfg)
+            calibration = settings.pop("instrument_calibration")
+            payload = super().prepare_simulation_payload(base_simulation_payload, settings)
+            payload["calibration"] = calibration
+            return payload
+
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    sim = InstrumentHybrid()
+    payload = prepare_simulation_payload(sim, {
+        "config_path": str(ini), "instrument_calibration": "example", "diagnostics_level": "validation",
+    })
+    assert payload["calibration"] == "example"
+    assert "instrument_calibration" not in payload
+    sim.validate_simulation_payload(payload)
+    sim.load_simulation_payload(payload)
+
+
+def test_model_hook_runs_once_per_load_and_accepts_libraries_from_the_ini(tmp_path):
+    built = []
+
+    class InstrumentHybrid(HybridSimulation):
+        def _customize_model(self, model, simulation_payload):
+            built.append(model)
+            return model
+
+    ini, science, metrics = _write_hybrid_inputs(tmp_path)
+    sim = InstrumentHybrid()
+    payload = sim.prepare_simulation_payload(_base_payload(sim), {"config_path": str(ini)})
+    ini.unlink()
+    sim.load_simulation_payload(payload)
+    sim.load_setup_payload(_setup_payload())
+    assert len(built) == 1
+    first = sim.create(0, _options())
+    assert first.runtime["model"] is sim.create(1, _options()).runtime["model"]
+    sim.load_simulation_payload(payload)
+    assert len(built) == 2 and built[0] is not built[1]
+    assert sim._model is built[1]
+
+
+@pytest.mark.parametrize(
+    ("lo_model", "error"),
+    [
+        ("unknown", "'unknown' is not a valid LowOrderModel"),
+        ("ho-psf-driven", "Unsupported HO PSF-Driven"),
+    ],
+)
+def test_hybrid_propagates_model_configuration_errors(tmp_path, lo_model, error):
+    sim = HybridSimulation()
+    payload = _simulation_payload(tmp_path)
+    sim.load_simulation_payload(payload)
+    model = sim._model
+    payload["lo_model"] = lo_model
+
+    for read in (sim.validate_simulation_payload, sim.load_simulation_payload):
+        with pytest.raises(ValueError, match=error):
+            read(payload)
+        assert sim._model is model
+
+
+def test_hybrid_validates_configured_policy(
     tmp_path: Path,
 ) -> None:
     payload = _simulation_payload(tmp_path)
-    assert payload[HybridSimulation.KEY_NON_PSD_POLICY] == "error"
-
-    legacy_payload = dict(payload)
-    del legacy_payload[HybridSimulation.KEY_NON_PSD_POLICY]
     sim = HybridSimulation()
-    sim.load_simulation_payload(legacy_payload)
-    assert sim._non_psd_policy.value == "error"
+    sim.load_simulation_payload(payload)
+    assert sim._model.non_psd_policy.value == "error"
 
     invalid_root = tmp_path / "invalid"
     invalid_root.mkdir()
     ini_path, _, _ = _write_hybrid_inputs(invalid_root)
+    ini_path.write_text(ini_path.read_text().replace("[hybrid]", "[hybrid]\nnon_psd_policy=unsupported"))
     with pytest.raises(ValueError, match="non_psd_policy"):
-        HybridSimulation().prepare_simulation_payload(
-            _base_payload(HybridSimulation()),
-            {
-                "base_path": str(invalid_root),
-                "config_path": ini_path.name,
-                "science_ho_psf_interpolator_path": "science.pkl",
-                "ngs_ho_metric_interpolator_path": "ngs.pkl",
-                "non_psd_policy": "unsupported",
-            },
-        )
+        sim.prepare_simulation_payload(_base_payload(sim), {"config_path": str(ini_path)})
+    with pytest.raises(ValueError, match="non_psd_policy"):
+        sim.validate_simulation_payload(payload | {"base_config": ini_path.read_text()})
 
 
 def test_hybrid_payload_retains_file_paths_and_diagnostic_units(
@@ -178,20 +339,17 @@ def test_hybrid_payload_retains_file_paths_and_diagnostic_units(
     sim = HybridSimulation()
     ini_path, science_path, ngs_path = _write_hybrid_inputs(tmp_path)
     payload = dict(
-        sim.prepare_simulation_payload(
-            _base_payload(sim),
+        prepare_simulation_payload(
+            sim,
             {
                 "base_path": str(tmp_path),
                 "config_path": ini_path.name,
-                "science_ho_psf_interpolator_path": science_path.name,
-                "ngs_ho_metric_interpolator_path": ngs_path.name,
                 "diagnostics_level": "validation",
             },
         )
     )
 
-    assert payload["science_ho_psf_interpolator_path"] == str(science_path)
-    assert payload["ngs_ho_metric_interpolator_path"] == str(ngs_path)
+    assert payload["base_config"] == ini_path.read_text()
     assert schema.KEY_SIMULATION_META_FIELDS not in payload
     assert not any(
         key.endswith(("_interpolator_provenance", "_interpolator_builder"))
@@ -201,63 +359,102 @@ def test_hybrid_payload_retains_file_paths_and_diagnostic_units(
     sim.validate_simulation_payload(payload)
 
 
-def test_hybrid_load_simulation_payload_defers_interpolator_loading(tmp_path: Path) -> None:
+def test_hybrid_load_simulation_payload_binds_model_before_setup(tmp_path: Path) -> None:
     sim = HybridSimulation()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
 
-    assert sim._science_ho_psf_interpolator is None
-    assert sim._ngs_ho_metric_interpolator is None
+    assert isinstance(sim._model, hybrid_ao_psf.MastselModel)
 
-    assert sim.science_ho_psf_interpolator.psf_shape == (5, 5)
-    assert sim._science_ho_psf_interpolator is sim.science_ho_psf_interpolator
-    assert set(sim.ngs_ho_metric_interpolator.metric_names) == {"ee", "fwhm", "sr"}
-    assert sim._ngs_ho_metric_interpolator is sim.ngs_ho_metric_interpolator
+    assert sim._model.science_psfs.psf_shape == (5, 5)
+    assert set(sim._model.ngs_metrics.metric_names) == {"ee", "fwhm", "sr"}
 
 
-def test_hybrid_runtime_getters_reuse_process_cached_interpolators_across_instances(tmp_path: Path) -> None:
+def test_hybrid_binds_interpolators_at_dataset_precision(tmp_path: Path) -> None:
     payload = _simulation_payload(tmp_path)
     first = HybridSimulation()
-    second = HybridSimulation()
-
     first.load_simulation_payload(payload)
-    second.load_simulation_payload(payload)
-
-    assert second.science_ho_psf_interpolator is first.science_ho_psf_interpolator
-    assert second.ngs_ho_metric_interpolator is first.ngs_ho_metric_interpolator
+    assert first._model.ngs_metrics.dtype == np.dtype("float32")
 
     double = HybridSimulation()
     double.load_simulation_payload(payload | {schema.KEY_SIMULATION_PRECISION: "float64"})
-    assert double.science_ho_psf_interpolator.dtype == np.dtype("float64")
-    assert double.ngs_ho_metric_interpolator.dtype == np.dtype("float64")
-    assert double.science_ho_psf_interpolator is not first.science_ho_psf_interpolator
-    assert double.ngs_ho_metric_interpolator is not first.ngs_ho_metric_interpolator
-    assert first.science_ho_psf_interpolator.dtype == np.dtype("float32")
+    assert double._model.science_psfs.dtype == np.dtype("float64")
+    assert double._model.ngs_metrics.dtype == np.dtype("float64")
+    assert double._model.science_psfs is not first._model.science_psfs
+    assert double._model.ngs_metrics is not first._model.ngs_metrics
+    assert first._model.science_psfs.dtype == np.dtype("float32")
 
 
 def test_hybrid_validate_simulation_payload_does_not_rebind_interpolators(tmp_path: Path) -> None:
     sim = HybridSimulation()
     payload = _simulation_payload(tmp_path)
     sim.load_simulation_payload(payload)
-    original = sim.science_ho_psf_interpolator
+    original = sim._model.science_psfs
 
     invalid = dict(payload)
-    invalid["science_ho_psf_interpolator_path"] = str(tmp_path / "missing.pkl")
-    with pytest.raises(FileNotFoundError, match="science_ho_psf_interpolator_path"):
+    invalid["base_config"] = payload["base_config"].replace("science.pkl", "missing.pkl")
+    with pytest.raises(FileNotFoundError, match="science_psf_file"):
         sim.validate_simulation_payload(invalid)
 
-    assert sim.science_ho_psf_interpolator is original
+    assert sim._model.science_psfs is original
+
+
+def test_direct_hybrid_load_requires_a_configured_science_psf_library(tmp_path: Path) -> None:
+    sim = HybridSimulation()
+    payload = _simulation_payload(tmp_path)
+    sim.load_simulation_payload(payload)
+    previous = sim._model
+    payload["base_config"] = payload["base_config"].replace("science_psf_file=science.pkl\n", "")
+
+    with pytest.raises(ValueError, match="PSF prediction requires a science PSF library"):
+        sim.load_simulation_payload(payload)
+
+    assert sim._model is previous
 
 
 def test_hybrid_load_simulation_payload_failure_does_not_partially_bind(tmp_path: Path) -> None:
     sim = HybridSimulation()
     payload = _simulation_payload(tmp_path)
-    payload["science_ho_psf_interpolator_path"] = str(tmp_path / "missing.pkl")
+    payload["base_config"] = payload["base_config"].replace("science.pkl", "missing.pkl")
 
-    with pytest.raises(FileNotFoundError, match="science_ho_psf_interpolator_path"):
+    with pytest.raises(FileNotFoundError, match="science_psf_file"):
         sim.load_simulation_payload(payload)
 
     with pytest.raises(TypeError, match="base config is not configured"):
         _ = sim.base_config
+
+
+@pytest.mark.parametrize(
+    "changes, error, message",
+    [
+        ({"diagnostics_level": "validation"}, ValueError, "diagnostic_fields"),
+        ({"base_config": 42}, TypeError, "base_config"),
+        ({"base_config": "invalid INI"}, MissingSectionHeaderError, "section headers"),
+        ({"base_config": _ini_text().replace("ngs.pkl", "missing.pkl")}, FileNotFoundError, "ngs_metric_file"),
+    ],
+)
+def test_hybrid_rejected_reload_preserves_bound_model_and_dataset_settings(
+    tmp_path: Path, changes, error, message
+) -> None:
+    sim = HybridSimulation()
+    payload = _simulation_payload(tmp_path)
+    sim.load_simulation_payload(payload)
+    original_model = sim._model
+    original_dtype = sim.dtype
+    original_base = sim.base_config
+
+    invalid = payload | {
+        "base_config": payload["base_config"] + "\n; replacement INI\n",
+        "precision": "float64",
+        **changes,
+    }
+    with pytest.raises(error, match=message):
+        sim.load_simulation_payload(invalid)
+
+    assert sim._model is original_model
+    assert sim.base_config is original_base
+    assert sim.base_config_text == payload["base_config"]
+    assert sim.dtype == original_dtype
+    assert sim.diagnostics_level == payload["diagnostics_level"]
 
 
 def test_hybrid_provider_uses_file_pixel_scale_and_passes_magnitude(tmp_path: Path) -> None:
@@ -265,15 +462,16 @@ def test_hybrid_provider_uses_file_pixel_scale_and_passes_magnitude(tmp_path: Pa
     payload = {**_simulation_payload(tmp_path), "precision": "float64"}
     sim.load_simulation_payload(payload)
     sim.load_setup_payload(_setup_payload())
-    resolved = sim._resolve_hybrid_inputs(sim.create(0, _options()))
-    assert resolved.request.ngs_flux is None
-    np.testing.assert_array_equal(resolved.request.ngs_magnitude.to_value(u.mag), [14.0])
-    assert resolved.lo_model.ngs_magnitude_zeropoint == _setup_payload()["ngs_magnitude_zeropoint"]
-    result = resolved.science_psfs.evaluate(
-        zenith_angle=resolved.request.zenith_angle,
-        wavelength=resolved.request.wavelength,
-        x=resolved.request.science_positions[:, 0],
-        y=resolved.request.science_positions[:, 1],
+    context = sim.create(0, _options())
+    request = sim._build_request(context)
+    assert request.ngs_flux is None
+    np.testing.assert_array_equal(request.ngs_magnitude.to_value(u.mag), [14.0])
+    assert request.ngs_magnitude_zeropoint == _setup_payload()["ngs_magnitude_zeropoint"]
+    result = context.runtime["model"].science_psfs.evaluate(
+        zenith_angle=request.zenith_angle,
+        wavelength=request.wavelength,
+        x=request.science_positions[:, 0],
+        y=request.science_positions[:, 1],
     )
 
     assert result.pixel_scale.to_value(u.mas) == pytest.approx(4.0)
@@ -313,13 +511,12 @@ def test_hybrid_create_applies_science_offsets_to_runtime_setup(tmp_path: Path) 
         context.resolved_sci_theta.to_value(u.deg),
         np.mod(np.rad2deg(np.arctan2([0.5, 0.5], [0.25, 0.75])), 360.0),
     )
-    resolved = sim._resolve_hybrid_inputs(context)
-    request = resolved.request
+    request = sim._build_request(context)
     np.testing.assert_allclose(
         request.science_positions.to_value(u.arcsec), [[0.25, 0.5], [0.75, 0.5]]
     )
     pre_engine_ini = ConfigParser()
-    pre_engine_ini.read_string(resolved.lo_model.mastsel_ini)
+    pre_engine_ini.read_string(context.runtime["model"].mastsel_ini)
     assert pre_engine_ini["sources_science"]["Zenith"] == "[0.0,1.0]"
     assert pre_engine_ini["sources_LO"]["Zenith"] == "[0.0]"
     assert pre_engine_ini["sensor_LO"]["NumberLenslets"] == "[16]"
@@ -327,19 +524,161 @@ def test_hybrid_create_applies_science_offsets_to_runtime_setup(tmp_path: Path) 
     assert request.zenith_angle.to_value(u.deg) == pytest.approx(20.0)
 
 
-def test_hybrid_subclass_can_replace_resolved_provider(
+@pytest.mark.parametrize("field", ["atm_profiles", "atm_wavelength", "r0", "seeing", "atm_profile_id", "zenith_angle"])
+@pytest.mark.parametrize("accepts_atmosphere", [False, True])
+def test_init_checks_explicit_atmosphere_before_applying_ini_defaults(tmp_path, monkeypatch, field, accepts_atmosphere):
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    # Exercise the adapter with the same inputs under both model contracts.
+    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "accepts_observation_atmosphere", accepts_atmosphere)
+    setup = _setup_payload()
+    profiles = setup.pop("atm_profiles")
+    options = {"zenith_angle": [5, 25] * u.deg}
+    if field == "atm_wavelength":
+        setup[field] = 0.7 * u.um
+    elif field == "atm_profiles":
+        setup[field] = profiles
+    elif field == "r0":
+        options[field] = [0.16, 0.2] * u.m
+    elif field == "seeing":
+        options[field] = [0.6, 0.8] * u.arcsec
+    elif field == "atm_profile_id":
+        options[field] = np.array([0, 0])
+
+    path = tmp_path / "atmosphere.h5"
+    request = InitDatasetRequest(
+        dataset_path=path,
+        simulation=SimulationConfig(name="hybrid", specific_fields={"config_path": str(ini)}),
+        setup=setup,
+        options=OptionsConfig(options),
+    )
+    if not accepts_atmosphere and field != "zenith_angle":
+        with pytest.raises(ValueError, match=rf"fixed atmosphere.*{field}"):
+            ao_predict.init_dataset(request)
+        assert not path.exists()
+        return
+
+    assert ao_predict.init_dataset(request) == 2
+    store = SimulationStore(path)
+    for index, angle in enumerate(options["zenith_angle"]):
+        row = store.read_sim_options(index)
+        assert row["zenith_angle"] == angle
+        if field == "r0":
+            assert row["r0"] == options[field][index]
+        elif field == "seeing":
+            expected = 0.98 * setup["atm_wavelength"].to(u.m) / options[field][index].to_value(u.rad)
+            assert u.isclose(row["r0"], expected)
+        else:
+            assert u.isclose(row["r0"], 0.16 * u.m)
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+def test_dataset_rows_resolve_atmosphere_before_building_mastsel_request(tmp_path, as_table):
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    setup = _setup_payload()
+    setup["atm_wavelength"] = 0.7 * u.um
+    setup["atm_profiles"]["1"] = {**setup["atm_profiles"]["0"], "name": "second", "r0": 0.31 * u.m}
+    if as_table:
+        options = ao_predict.TableOptionsConfig(
+            columns=["atm_profile_id", "r0", "seeing"], units={"r0": "m", "seeing": "arcsec"},
+            rows=[[0, None, None], [1, None, None], [1, 0.27, None], [1, None, 0.8]],
+        )
+    else:
+        options = OptionsConfig({
+            "atm_profile_id": np.array([0, 1, 1, 1]),
+            "r0": [np.nan, np.nan, 0.27, np.nan] * u.m,
+            "seeing": [np.nan, np.nan, np.nan, 0.8] * u.arcsec,
+        })
+    path = tmp_path / "profiles.h5"
+    ao_predict.init_dataset(InitDatasetRequest(
+        dataset_path=path, simulation={"name": "hybrid", "config_path": str(ini)}, setup=setup, options=options,
+    ))
+    store = SimulationStore(path)
+    sim = create_simulation_from_payload(store.read_simulation())
+    sim.load_setup_payload(store.read_setup())
+
+    expected = [0.16, 0.31, 0.27, 0.98 * 0.7e-6 / (0.8 * u.arcsec).to_value(u.rad)] * u.m
+    for i, r0 in enumerate(expected):
+        row = add_runtime_derived_options(store.read_sim_options(i))
+        assert u.isclose(row["r0"], r0)
+        request = sim._build_request(sim.create(i, row))
+        assert u.isclose(request.atmosphere.fried_parameter, r0)
+        assert u.isclose(request.atmosphere.reference_wavelength, setup["atm_wavelength"])
+
+
+@pytest.mark.parametrize("setup_factor", [None, 2.0])
+def test_fixed_photometry_uses_model_zeropoint_for_default_magnitudes(tmp_path, monkeypatch, setup_factor):
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    fixed = 1e10 * u.photon / (u.m**2 * u.s)
+    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "fixed_ngs_magnitude_zeropoint", property(lambda self: fixed))
+    setup = {"ee_apertures": [50] * u.mas}
+    if setup_factor is not None:
+        setup["ngs_magnitude_zeropoint"] = setup_factor * fixed
+    path = tmp_path / "photometry.h5"
+    ao_predict.init_dataset(InitDatasetRequest(
+        dataset_path=path, simulation={"name": "hybrid", "config_path": str(ini)},
+        setup=setup, options=OptionsConfig({"zenith_angle": [20] * u.deg}),
+    ))
+    store = SimulationStore(path)
+    sim = create_simulation_from_payload(store.read_simulation())
+    sim.load_setup_payload(store.read_setup())
+    request = sim._build_request(sim.create(0, add_runtime_derived_options(store.read_sim_options(0))))
+    assert request.ngs_magnitude_zeropoint is None
+    photometry = WFSPhotometryConfig(telescope_diameter=8 * u.m, n_channels=16, frame_rate=500 * u.Hz, zeropoint=fixed)
+    photons = magnitudes_to_photons_per_frame(request.ngs_magnitude, photometry)
+    assert u.allclose(photons, [100] * u.photon)
+
+
+@pytest.mark.parametrize("field", [
+    "lo_model", "e2e_config_path", "model_overrides", "science_ho_psf_interpolator_path",
+    "ngs_ho_metric_interpolator_path", "non_psd_policy", "science_psf_file", "ngs_metric_file", "ngs_psf_file",
+    "noise_model", "prediction_inputs_checksum", "version",
+])
+def test_hybrid_rejects_unsupported_simulation_settings(tmp_path, field):
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    with pytest.raises(ValueError, match=field):
+        create_simulation_from_config({"name": "hybrid", "config_path": str(ini), field: "unusable"})
+
+
+@pytest.mark.parametrize("name", ["Tiptop[ho-psf-driven]", "ao_predict.simulation.tiptop:TiptopSimulation[mastsel]"])
+def test_simulation_rejects_unsupported_name_selector(name):
+    with pytest.raises(ValueError, match="does not accept a simulation name selector"):
+        create_simulation_from_config({"name": name})
+
+
+def test_mastsel_rows_reuse_model_across_profiles_and_payload_rebind(tmp_path):
+    sim = HybridSimulation()
+    setup = _setup_payload()
+    setup["atm_profiles"]["1"] = {
+        **setup["atm_profiles"]["0"], "name": "wind", "r0": 0.22 * u.m,
+        "wind_speed": [7, 13] * u.m / u.s,
+    }
+    sim.load_simulation_payload(_simulation_payload(tmp_path))
+    sim.load_setup_payload(setup)
+    options = _options()
+    options.pop(schema.KEY_OPTION_R0, None)
+    first_row = sim.create(0, options)
+    first = sim._build_request(first_row)
+    sim.load_setup_payload({**setup, "ngs_magnitude_zeropoint": 2 * setup["ngs_magnitude_zeropoint"]})
+    second_row = sim.create(1, {**options, "atm_profile_id": 1})
+    second = sim._build_request(second_row)
+    assert first_row.runtime["model"] is second_row.runtime["model"]
+    assert first.ngs_magnitude_zeropoint == setup["ngs_magnitude_zeropoint"].astype(sim.dtype)
+    assert second.ngs_magnitude_zeropoint == 2 * first.ngs_magnitude_zeropoint
+    assert first.atmosphere.fried_parameter != second.atmosphere.fried_parameter
+    assert second.atmosphere.fried_parameter == 0.22 * u.m
+    np.testing.assert_array_equal(second.atmosphere.wind_speeds.to_value(u.m / u.s), [7, 13])
+
+
+def test_hybrid_subclass_can_customize_science_provider_at_load(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resolved_fields: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    evaluations = []
 
     class ScienceProvider:
         def evaluate(self, *, zenith_angle, wavelength, x, y):
             del zenith_angle
-            resolved_fields["science"] = (
-                x.to_value(u.arcsec),
-                y.to_value(u.arcsec),
-            )
+            evaluations.append((x.to_value(u.arcsec), y.to_value(u.arcsec)))
             return PsfPrediction(
                 psfs=np.full((2, 5, 5), 2.0, dtype=np.float32),
                 pixel_scale=7.0 * u.mas,
@@ -352,21 +691,11 @@ def test_hybrid_subclass_can_replace_resolved_provider(
             )
 
     class CustomHybrid(HybridSimulation):
-        def _resolve_hybrid_inputs(self, context):
-            resolved = super()._resolve_hybrid_inputs(context)
-            resolved_fields["request"] = (
-                resolved.request.science_positions[:, 0].to_value(u.arcsec),
-                resolved.request.science_positions[:, 1].to_value(u.arcsec),
-            )
-            return HybridResolvedInputs(
-                request=resolved.request,
-                science_psfs=ScienceProvider(),
-                lo_model=resolved.lo_model,
-                ngs_used=resolved.ngs_used,
-            )
+        def _customize_model(self, model, simulation_payload):
+            return replace(model, science_psfs=ScienceProvider())
 
     monkeypatch.setattr(
-        "hybrid_ao_psf._mastsel._load_mavis_lo",
+        "hybrid_ao_psf.mastsel.model._load_mavis_lo",
         lambda: _fake_mavis_lo(np.zeros((2, 2, 2), dtype=float)),
     )
 
@@ -379,16 +708,15 @@ def test_hybrid_subclass_can_replace_resolved_provider(
         schema.KEY_OPTION_SCI_DY: np.array([0.5, 0.5], dtype=np.float32) * u.arcsec,
     }
     context = sim.create(0, options)
-    assert context.runtime["effective_parser"] is not sim.base_config.parser
+    assert context.runtime["model"] is sim._model
     sim.run(context)
     sim.finalize(context)
 
     expected_x = np.array([0.25, 0.75])
     expected_y = np.array([0.5, 0.5])
-    assert set(resolved_fields) == {"science", "request"}
-    for resolved_x, resolved_y in resolved_fields.values():
-        np.testing.assert_allclose(resolved_x, expected_x)
-        np.testing.assert_allclose(resolved_y, expected_y)
+    [(resolved_x, resolved_y)] = evaluations
+    np.testing.assert_allclose(resolved_x, expected_x)
+    np.testing.assert_allclose(resolved_y, expected_y)
     assert context.result is not None
     assert context.result.meta["pixel_scale"].to_value(u.mas) == np.float32(7.0)
     assert context.result.meta["tel_diameter"].to_value(u.m) == np.float32(9.0)
@@ -437,10 +765,32 @@ def test_hybrid_run_calls_mastsel_with_metrics_and_converts_units(tmp_path: Path
             )
             return np.stack([np.eye(2), 4.0 * np.eye(2)])
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: FakeMavisLO)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
 
+    science_positions = []
+    evaluate_science = hybrid_ao_psf.PsfInterpolator.evaluate
+
+    def observe_science(provider, **coordinates):
+        science_positions.append((coordinates["x"], coordinates["y"]))
+        return evaluate_science(provider, **coordinates)
+
+    monkeypatch.setattr(hybrid_ao_psf.PsfInterpolator, "evaluate", observe_science)
+    evaluations = []
+    evaluate = hybrid_ao_psf.PsfMetricInterpolator.evaluate
+
+    def count_evaluations(provider, **coordinates):
+        evaluations.append(provider)
+        return evaluate(provider, **coordinates)
+
+    monkeypatch.setattr(hybrid_ao_psf.PsfMetricInterpolator, "evaluate", count_evaluations)
     context = sim.create(0, _options())
+    assert not evaluations and not science_positions
     sim.run(context)
+    assert len(science_positions) == 1
+    np.testing.assert_allclose(science_positions[0][0].to_value(u.arcsec), [0, 1])
+    np.testing.assert_allclose(science_positions[0][1].to_value(u.arcsec), [0, 0])
+    assert len(evaluations) == 1
+    assert evaluations[0] is sim._model.ngs_metrics
     sim.finalize(context)
     extra = sim.build_extra_stats(context)
 
@@ -492,15 +842,15 @@ def test_hybrid_run_calls_upstream_engine_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "hybrid_ao_psf._mastsel._load_mavis_lo",
+        "hybrid_ao_psf.mastsel.model._load_mavis_lo",
         lambda: _fake_mavis_lo(np.zeros((2, 2, 2), dtype=float)),
     )
-    calls: list[tuple[object, object, object]] = []
+    calls: list[tuple[object, object]] = []
 
-    def observed_simulate(request, science_psfs, *, lo_model):
+    def observed_simulate(request, *, lo_model):
         assert lo_model.ctot_correction is None
-        calls.append((request, science_psfs, lo_model))
-        return hybrid_ao_psf.simulate(request, science_psfs, lo_model=lo_model)
+        calls.append((request, lo_model))
+        return hybrid_ao_psf.simulate(request, lo_model=lo_model)
 
     monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", observed_simulate)
     sim = HybridSimulation()
@@ -511,46 +861,44 @@ def test_hybrid_run_calls_upstream_engine_once(
     sim.run(context)
 
     assert len(calls) == 1
-    request, science_psfs, lo_model = calls[0]
+    request, lo_model = calls[0]
     assert lo_model.non_psd_policy.value == "error"
     assert request.diagnostics_level.value == "none"
-    assert science_psfs is sim.science_ho_psf_interpolator
-    assert lo_model.ngs_metrics is sim.ngs_ho_metric_interpolator
+    assert lo_model.science_psfs is sim._model.science_psfs
+    assert lo_model.ngs_metrics is sim._model.ngs_metrics
     assert isinstance(context.runtime[HybridSimulation.KEY_RUNTIME_RESULT], HybridResult)
 
 
 def test_hybrid_subclass_forwards_exact_correction_once(tmp_path, monkeypatch):
     correction = HybridCtotCorrection(lambda ctot, context: None, {"fit": "fit.json"})
 
+    configured = []
+
     class CorrectedHybrid(HybridSimulation):
-        def _resolve_hybrid_inputs(self, context):
-            resolved = super()._resolve_hybrid_inputs(context)
-            return replace(resolved, lo_model=replace(resolved.lo_model, ctot_correction=correction))
+        def _customize_model(self, model, simulation_payload):
+            model = replace(model, ctot_correction=correction)
+            configured.append(model)
+            return model
 
     sim = CorrectedHybrid()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
-    original = HybridSimulation._resolve_hybrid_inputs(sim, context)
-    assert original.lo_model.ctot_correction is None
-    with pytest.raises(TypeError, match="lo_model"):
-        replace(original, lo_model=object())
     calls = []
     sentinel = object()
 
-    def engine(request, science_psfs, *, lo_model):
-        calls.append(lo_model.ctot_correction)
-        assert request is not None
-        assert science_psfs is original.science_psfs
-        assert lo_model.ngs_metrics is original.lo_model.ngs_metrics
+    def engine(request, *, lo_model):
+        calls.append(lo_model)
+        assert lo_model.ctot_correction is correction
         return sentinel
 
     monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", engine)
-    sim.run(context)
-    assert calls == [correction]
-    assert calls[0] is correction
-    assert context.runtime[HybridSimulation.KEY_RUNTIME_RESULT] is sentinel
-    np.testing.assert_array_equal(context.runtime[HybridSimulation.KEY_RUNTIME_NGS_USED], original.ngs_used)
+    for index in range(2):
+        context = sim.create(index, _options())
+        sim.run(context)
+        assert context.runtime[HybridSimulation.KEY_RUNTIME_RESULT] is sentinel
+    assert len(configured) == 1
+    assert len(calls) == 2
+    assert all(model is configured[0] for model in calls)
 
 
 def test_hybrid_adapter_runs_real_mastsel(tmp_path: Path) -> None:
@@ -576,13 +924,11 @@ def test_hybrid_adapter_runs_real_mastsel(tmp_path: Path) -> None:
     )
     sim = HybridSimulation()
     sim.load_simulation_payload(
-        sim.prepare_simulation_payload(
-            _base_payload(sim),
+        prepare_simulation_payload(
+            sim,
             {
                 "base_path": str(tmp_path),
                 "config_path": ini_path.name,
-                "science_ho_psf_interpolator_path": science_path.name,
-                "ngs_ho_metric_interpolator_path": ngs_path.name,
             },
         )
     )
@@ -612,7 +958,7 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
             del args, kwargs
             return np.stack([np.eye(2), 4.0 * np.eye(2)])
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: FakeMavisLO)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
 
     request = InitDatasetRequest(
         dataset_path=dataset_path,
@@ -621,8 +967,6 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
             base_path=str(tmp_path),
             specific_fields={
                 "config_path": ini_path.name,
-                "science_ho_psf_interpolator_path": science_path.name,
-                "ngs_ho_metric_interpolator_path": ngs_path.name,
             },
         ),
         setup=SetupConfig(
@@ -652,12 +996,6 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
     )
     ao_predict.init_dataset(request)
 
-    with h5py.File(dataset_path, "r+") as handle:
-        simulation = handle["simulation"]
-        simulation.create_dataset("science_ho_psf_interpolator_provenance", data=["old-science.fits"])
-        simulation.create_group("science_ho_psf_interpolator_builder")
-        simulation.create_dataset("ngs_ho_metric_interpolator_provenance", data=["old-ngs.fits"])
-        simulation.create_group("ngs_ho_metric_interpolator_builder")
     ao_predict.validate_dataset_matches_request(dataset_path, request)
 
     summary = run_simulations_by_state(dataset_path, num_workers=1)
@@ -676,18 +1014,26 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
     assert store.read_analysis_diagnostics() == {}
     assert store.read_simulation_diagnostics(0) == {}
 
-    # Model a completed pre-extraction dataset with no new policy field and
-    # references to interpolation files no longer present on disk.
+    assert store.read_simulation()["lo_model"] == "mastsel"
+
+    # A completed older dataset can still be analysed after its input files are removed.
     with h5py.File(dataset_path, "r+") as handle:
-        del handle["simulation"][HybridSimulation.KEY_NON_PSD_POLICY]
+        simulation = handle["simulation"]
+        del simulation["config_source_path"]
+        del simulation["version"]
+        simulation["version"] = "0.0.1"
+        simulation["science_ho_psf_interpolator_path"] = str(science_path)
+        simulation["ngs_ho_metric_interpolator_path"] = str(ngs_path)
     science_path.unlink()
     ngs_path.unlink()
+    with pytest.raises(ValueError, match="version mismatch"):
+        create_simulation_from_payload(store.read_simulation())
     historical = load_analysis_dataset(dataset_path)
     assert historical.simulation_payload["name"] == (
         "ao_predict.simulation.hybrid:HybridSimulation"
     )
     assert historical.simulation_payload["version"] == "0.0.1"
-    assert HybridSimulation.KEY_NON_PSD_POLICY not in historical.simulation_payload
+    assert "model_overrides" not in historical.simulation_payload
     np.testing.assert_allclose(
         historical.sim(0).stats["jitter"].to_value(u.mas),
         stats["jitter"].to_value(u.mas),
@@ -715,7 +1061,7 @@ def test_hybrid_stats_preprocessing_receives_psf_metadata_without_source_meta(
             observed_meta.append(tuple(sorted(meta)))
             return super().prepare_psfs_for_stats(psfs, setup, meta)
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: FakeMavisLO)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
     sim = ObservingHybrid()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
     sim.load_setup_payload(_setup_payload())
@@ -739,6 +1085,7 @@ def test_hybrid_validation_diagnostics_are_persisted_and_readable(
     non_psd_policy: str,
 ) -> None:
     ini_path, science_path, ngs_path = _write_hybrid_inputs(tmp_path)
+    ini_path.write_text(ini_path.read_text().replace("[hybrid]", f"[hybrid]\nnon_psd_policy={non_psd_policy}"))
     dataset_path = tmp_path / "hybrid_validation.h5"
 
     class FakeMavisLO:
@@ -754,7 +1101,7 @@ def test_hybrid_validation_diagnostics_are_persisted_and_readable(
                 second[1, 1] = -1.0
             return np.stack([np.eye(2), second])
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: FakeMavisLO)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
 
     ao_predict.init_dataset(
         InitDatasetRequest(
@@ -764,10 +1111,7 @@ def test_hybrid_validation_diagnostics_are_persisted_and_readable(
                 base_path=str(tmp_path),
                 specific_fields={
                     "config_path": ini_path.name,
-                    "science_ho_psf_interpolator_path": science_path.name,
-                    "ngs_ho_metric_interpolator_path": ngs_path.name,
                     "diagnostics_level": "validation",
-                    "non_psd_policy": non_psd_policy,
                 },
             ),
             setup=SetupConfig(
@@ -836,7 +1180,7 @@ def test_hybrid_debug_string_diagnostics_read_as_text(tmp_path: Path, monkeypatc
             del args, kwargs
             return np.stack([np.eye(2), 4.0 * np.eye(2)])
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: FakeMavisLO)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
 
     ao_predict.init_dataset(
         InitDatasetRequest(
@@ -846,8 +1190,6 @@ def test_hybrid_debug_string_diagnostics_read_as_text(tmp_path: Path, monkeypatc
                 base_path=str(tmp_path),
                 specific_fields={
                     "config_path": ini_path.name,
-                    "science_ho_psf_interpolator_path": science_path.name,
-                    "ngs_ho_metric_interpolator_path": ngs_path.name,
                     "diagnostics_level": "debug",
                 },
             ),
@@ -891,7 +1233,7 @@ def test_hybrid_debug_diagnostics_include_full_ctot_and_runtime_ini(
 ) -> None:
     ctot_nm2 = np.stack([np.eye(2), 2.0 * np.eye(2)])
     monkeypatch.setattr(
-        "hybrid_ao_psf._mastsel._load_mavis_lo",
+        "hybrid_ao_psf.mastsel.model._load_mavis_lo",
         lambda: _fake_mavis_lo(ctot_nm2),
     )
     sim = HybridSimulation()
@@ -944,13 +1286,11 @@ def test_hybrid_diagnostic_extension_fields_cannot_collide(tmp_path: Path) -> No
 
     sim = CollidingHybrid()
     with pytest.raises(ValueError, match="collide"):
-        sim.prepare_simulation_payload(
-            _base_payload(sim),
+        prepare_simulation_payload(
+            sim,
             {
                 "base_path": str(tmp_path),
                 "config_path": _write_hybrid_inputs(tmp_path)[0].name,
-                "science_ho_psf_interpolator_path": "science.pkl",
-                "ngs_ho_metric_interpolator_path": "ngs.pkl",
                 "diagnostics_level": "validation",
             },
         )
@@ -970,17 +1310,15 @@ def test_hybrid_diagnostic_extension_fields_are_appended(
             return {"project/custom_scalar": np.float32(12.5)}
 
     monkeypatch.setattr(
-        "hybrid_ao_psf._mastsel._load_mavis_lo",
+        "hybrid_ao_psf.mastsel.model._load_mavis_lo",
         lambda: _fake_mavis_lo(np.stack([np.eye(2), 2.0 * np.eye(2)])),
     )
     sim = ExtendedHybrid()
-    payload = sim.prepare_simulation_payload(
-        _base_payload(sim),
+    payload = prepare_simulation_payload(
+        sim,
         {
             "base_path": str(tmp_path),
             "config_path": _write_hybrid_inputs(tmp_path)[0].name,
-            "science_ho_psf_interpolator_path": "science.pkl",
-            "ngs_ho_metric_interpolator_path": "ngs.pkl",
             "diagnostics_level": "validation",
         },
     )
@@ -996,17 +1334,14 @@ def test_hybrid_diagnostic_extension_fields_are_appended(
     assert "mastsel/angle_to_wavefront_scale" in context.result.diagnostics
 
 
-def test_hybrid_rejects_missing_ngs() -> None:
+def test_hybrid_rejects_missing_ngs(tmp_path) -> None:
     sim = HybridSimulation()
+    sim.load_simulation_payload(_simulation_payload(tmp_path))
+    sim.load_setup_payload(_setup_payload())
     with pytest.raises(ValueError, match="at least one active NGS"):
-        sim._active_ngs_from_options(
-            {
-                schema.KEY_OPTION_NGS_R: np.array([0.0]) * u.arcsec,
-                schema.KEY_OPTION_NGS_THETA: np.array([0.0]) * u.deg,
-                schema.KEY_OPTION_NGS_MAGNITUDE: np.array([14.0]) * u.mag,
-                schema.KEY_OPTION_NGS_USED: np.array([False]),
-            }
-        )
+        sim.create(0, {**_options(), "ngs_used": np.array([False])})
+    with pytest.raises(ValueError, match="at least one active NGS"):
+        sim.create(0, {})
 
 
 def _fake_mavis_lo(ctot_nm2: np.ndarray) -> type:
@@ -1120,14 +1455,3 @@ def test_e2e_debug_diagnostics_align_active_stars_to_batch_slots() -> None:
     np.testing.assert_array_equal(padded[used, :, :, :][:, :, used, :].reshape(4, 4), covariance)
     assert np.isnan(padded[~used]).all()
     assert np.isnan(padded[:, :, ~used]).all()
-
-
-def test_hybrid_request_matching_flattens_persisted_diagnostic_specs() -> None:
-    fields = {
-        "science_ho_psf_interpolator_path": "science.pkl",
-        "ngs_ho_metric_interpolator_path": "ngs.pkl",
-    }
-    spec = {"dtype": "float64", "shape": ["num_sci", 2, 2], "unit": "mas2"}
-    expected = {**fields, "diagnostic_fields": {"covariance/ctot": spec}}
-    stored = {**fields, "diagnostic_fields": {"covariance": {"ctot": spec}}}
-    assert _hybrid_payload_for_request_match(expected, stored) == expected

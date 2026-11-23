@@ -7,10 +7,11 @@ from collections.abc import Mapping
 from configparser import ConfigParser
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
-from ao_core.io.ini import parse_ini, read_ini_scalar
+from ao_core.io.ini import IniSource, parse_ini, read_ini_scalar
 from ao_core.models.config import (
     AtmosphereConfig,
     DetectorConfig,
@@ -22,9 +23,26 @@ from ao_core.photometry import WFSPhotometryConfig, photons_per_frame_to_magnitu
 from astropy import units as u
 
 from .._units import quantity_value
+from ..utils import as_float_vector
 from . import atm, schema
 from .config_backed import ConfigBackedSimulation
 from .helpers import seeing_to_r0
+from .interfaces import SimulationSetup
+
+
+@dataclass(frozen=True)
+class ActiveNgs:
+    """Active guide stars for one observation, in their original slot order.
+
+    Attributes:
+        r: Field radii in arcseconds.
+        theta: Position angles in degrees.
+        magnitude: Magnitudes in the simulation's NGS band.
+    """
+
+    r: u.Quantity
+    theta: u.Quantity
+    magnitude: u.Quantity
 
 
 @dataclass
@@ -40,6 +58,10 @@ class TiptopBaseConfig:
 
     ini_text: str
     parser: ConfigParser
+
+    def as_ini_source(self, path: str | Path | None = None) -> IniSource:
+        """Supply the parsed INI to an engine, with its original path for relative inputs."""
+        return IniSource(text=self.ini_text, parser=self.parser, path=Path(path) if path else None)
 
     @cached_property
     def _atmosphere(self) -> AtmosphereConfig | None:
@@ -93,6 +115,7 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
     def __init__(self) -> None:
         """Initialize unbound TIPTOP-config-backed simulation state."""
         super().__init__()
+        self._prepared_ini: IniSource | None = None
         self._base_config: TiptopBaseConfig | None = None
 
     @property
@@ -113,18 +136,43 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
 
     # Simulation payload lifecycle
 
-    def _prepare_base_config_binding(self, base_config_text: str) -> TiptopBaseConfig:
-        """Parse serialized INI text into bindable config state."""
-        return TiptopBaseConfig(
-            ini_text=base_config_text,
-            parser=parse_ini(base_config_text),
+    def prepare_simulation_payload(
+        self,
+        base_simulation_payload: Mapping[str, Any],
+        simulation_cfg: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Parse the parent's source text and expose _prepared_ini to subclasses."""
+        payload = super().prepare_simulation_payload(base_simulation_payload, simulation_cfg)
+        self._prepared_ini = IniSource(
+            parser=parse_ini(self._prepared_config_text),
+            text=self._prepared_config_text,
+            path=self._prepared_config_path,
         )
+        return payload
 
-    def _bind_base_config(self, base_config: Any) -> None:
-        """Bind parsed INI config state for later lifecycle stages."""
-        if not isinstance(base_config, TiptopBaseConfig):
-            raise TypeError(f"{type(self).__name__} base config must be a TiptopBaseConfig.")
+    def validate_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
+        """Check the saved INI syntax and the parent dataset requirements."""
+        super().validate_simulation_payload(simulation_payload)
+        self._read_base_ini(simulation_payload)
+
+    def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
+        """Retain the parsed INI used to derive setup and option defaults."""
+        base_config = self._read_base_ini(simulation_payload)
+        super().load_simulation_payload(simulation_payload)
         self._base_config = base_config
+
+    def _read_base_ini(self, payload: Mapping[str, Any]) -> TiptopBaseConfig:
+        """Parse the candidate dataset's embedded INI independently of the current setup."""
+        text = self._get_required_base_config_text(payload)
+        return TiptopBaseConfig(ini_text=text, parser=parse_ini(text))
+
+    def _payload_ini(self, payload: Mapping[str, Any], path: str | Path) -> IniSource:
+        """Supply the embedded INI with its source path for relative file references."""
+        text = self._get_required_base_config_text(payload)
+        prepared = self._prepared_ini
+        if prepared is not None and prepared.text == text and prepared.path == Path(path):
+            return prepared
+        return self._read_base_ini(payload).as_ini_source(path)
 
     # Setup payload lifecycle
 
@@ -152,7 +200,7 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
                 are missing or invalid.
         """
         config = self.base_config
-        atmosphere = config._atmosphere
+        atmosphere = self._setup_atmosphere()
         if atmosphere is None or atmosphere.reference_wavelength is None:
             raise ValueError("TIPTOP atmosphere.Wavelength must be present to prepare setup payload.")
         default_atm_profile = self._get_default_atm_profile_from_ini(config.parser)
@@ -204,9 +252,9 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
             base_options_payload: User-provided option arrays and scalars.
 
         Returns:
-            A normalized options payload with missing wavelength, zenith angle,
-            atmospheric profile, ``r0``, and NGS defaults filled from the
-            bound base INI when possible.
+            A normalized payload with wavelength, zenith angle and NGS defaults
+            from the bound INI. Rows without an explicit atmospheric strength
+            take ``r0`` from the selected setup profile (profile zero by default).
 
         Raises:
             TypeError: If the base configuration has not been loaded or option
@@ -228,14 +276,10 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
                 raise ValueError("TIPTOP config missing sources_science.Wavelength for default wavelength option.")
             default_options[schema.KEY_OPTION_WAVELENGTH] = science_sources.wavelengths[0]
         if schema.KEY_OPTION_ZENITH_ANGLE not in options_payload:
-            telescope = config._telescope
-            if telescope is None or telescope.zenith_angle is None:
-                raise ValueError("TIPTOP config missing telescope.ZenithAngle for default zenith_angle option.")
-            default_options[schema.KEY_OPTION_ZENITH_ANGLE] = telescope.zenith_angle
+            angle_deg = self._get_default_zenith_angle_deg_from_ini(config.parser)
+            default_options[schema.KEY_OPTION_ZENITH_ANGLE] = angle_deg * u.deg
         if schema.KEY_OPTION_ATM_PROFILE_ID not in options_payload:
             default_options[schema.KEY_OPTION_ATM_PROFILE_ID] = np.int32(0)
-        if schema.KEY_OPTION_R0 not in options_payload:
-            default_options[schema.KEY_OPTION_R0] = self._default_r0(config._atmosphere)
 
         if not any(key in options_payload for key in schema.OPTION_KEYS_NGS):
             default_ngs_options = self._get_default_ngs_options_from_ini(
@@ -247,11 +291,59 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
                     values = np.asarray(values, dtype=float).reshape(1, -1)
                     options_payload[key] = np.broadcast_to(values, (num_sims, values.shape[1])).copy() * schema.OPTION_FIELD_UNITS[key]
 
-        return self._build_options_payload(
-            num_sims,
-            options_payload,
-            default_options=default_options,
+        options_payload = self._build_options_payload(num_sims, options_payload, default_options=default_options)
+        if schema.KEY_OPTION_R0 not in options_payload:
+            options_payload[schema.KEY_OPTION_R0] = np.full(num_sims, np.nan) * u.m
+        r0 = options_payload[schema.KEY_OPTION_R0]
+        if r0.shape != (num_sims,):
+            raise ValueError(f"options.r0 must be a 1D array with {num_sims} rows.")
+        missing = np.isnan(r0)
+        if schema.KEY_OPTION_SEEING in options_payload:
+            # The array input path converts explicit seeing after simulation defaults.
+            seeing = as_float_vector(options_payload[schema.KEY_OPTION_SEEING], label="seeing", length=num_sims)
+            missing &= np.isnan(seeing)
+        if np.any(missing):
+            profiles = setup_payload[schema.KEY_SETUP_ATM_PROFILES]
+            ids = options_payload[schema.KEY_OPTION_ATM_PROFILE_ID]
+            for profile_id in np.unique(ids[missing]):
+                profile = atm.select_atm_profile(profiles, profile_id)
+                r0[missing & (ids == profile_id)] = profile[atm.KEY_SETUP_ATM_PROFILE_R0]
+        return options_payload
+
+    # Runtime lifecycle
+
+    def _create_runtime_context(
+        self, index: int, options: dict[str, Any], setup: SimulationSetup
+    ) -> dict[str, Any]:
+        """Select the row's active guide stars from its padded NGS vectors.
+
+        Subclasses extend the returned mapping with their own runtime state.
+        Its ``active_ngs`` entry contains empty vectors when the row omits NGS
+        inputs or all slots are unused. A complete set of
+        vectors requires a matching ``ngs_used`` mask and finite active values.
+        """
+        if not all(key in options for key in schema.OPTION_KEYS_NGS):
+            empty = ActiveNgs(r=[] * u.arcsec, theta=[] * u.deg, magnitude=[] * u.mag)
+            return {"active_ngs": empty}
+        if schema.KEY_OPTION_NGS_USED not in options:
+            raise ValueError("NGS option vectors require the runtime ngs_used mask.")
+        used = np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1)
+
+        def select(key: str, unit: u.UnitBase) -> u.Quantity:
+            values = quantity_value(options[key], unit, label=key, dtype=float).reshape(-1)
+            if values.shape != used.shape:
+                raise ValueError(f"{key} and ngs_used must have identical shape.")
+            active = values[used]
+            if not np.all(np.isfinite(active)):
+                raise ValueError(f"Active {key} values must be finite.")
+            return active * unit
+
+        active_ngs = ActiveNgs(
+            r=select(schema.KEY_OPTION_NGS_R, u.arcsec),
+            theta=select(schema.KEY_OPTION_NGS_THETA, u.deg),
+            magnitude=select(schema.KEY_OPTION_NGS_MAGNITUDE, u.mag),
         )
+        return {"active_ngs": active_ngs}
 
     # INI field helpers
 
@@ -346,6 +438,18 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
             zeropoint=ngs_magnitude_zeropoint.to(u.photon / (u.m**2 * u.s)),
         )
 
+    def _get_default_zenith_angle_deg_from_ini(self, parser: ConfigParser) -> float:
+        """Resolve the zenith angle in degrees when the options omit it.
+
+        Subclasses can supply an instrument default from the bound INI.
+        The base implementation reads telescope.ZenithAngle and raises
+        ValueError if the INI omits it.
+        """
+        telescope = TelescopeConfig.from_ini(parser)
+        if telescope is None or telescope.zenith_angle is None:
+            raise ValueError("TIPTOP config missing telescope.ZenithAngle for default zenith_angle option.")
+        return float(telescope.zenith_angle.to_value(u.deg))
+
     @staticmethod
     def _default_r0(atmosphere_config: AtmosphereConfig | None) -> u.Quantity:
         """Resolve the default r0, preferring an explicit Fried parameter."""
@@ -366,6 +470,10 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
 
     # Default helpers
 
+    def _setup_atmosphere(self) -> AtmosphereConfig | None:
+        """Return the nominal atmosphere used to prepare the dataset setup."""
+        return self.base_config._atmosphere
+
     def _get_default_atm_profile_from_ini(self, parser: ConfigParser) -> dict[str, Any]:
         """Construct the default setup profile from a TIPTOP or MASTSEL INI.
 
@@ -375,7 +483,7 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
         """
         config = self._base_config
         if config is not None and parser is config.parser:
-            atmosphere_config = config._atmosphere
+            atmosphere_config = self._setup_atmosphere()
         else:
             atmosphere_config = AtmosphereConfig.from_ini(parser)
         r0 = self._default_r0(atmosphere_config)

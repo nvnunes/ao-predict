@@ -169,16 +169,14 @@ class BaseSimulation(Simulation, ABC):
 
     # Simulation payload lifecycle
 
-    def _build_simulation_payload(
+    def prepare_simulation_payload(
         self,
         base_simulation_payload: Mapping[str, Any],
         simulation_cfg: Mapping[str, Any],
-        *,
-        exclude_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Build persisted ``/simulation`` payload from core fields plus copied config fields.
 
-        This helper preserves the core-owned `/simulation` fields supplied by
+        This method preserves the core-owned `/simulation` fields supplied by
         ao-predict and appends only simulation-specific fields derived from the
         normalized simulation config.
         """
@@ -187,7 +185,6 @@ class BaseSimulation(Simulation, ABC):
             schema.KEY_CFG_SIMULATION_BASE_PATH,
             schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS,
             schema.KEY_SIMULATION_META_FIELDS,
-            *(str(k) for k in exclude_keys or ()),
         }
         diagnostics_level = self._normalize_diagnostics_level(
             simulation_cfg.get(schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL, schema.DIAGNOSTICS_LEVEL_NONE)
@@ -203,16 +200,19 @@ class BaseSimulation(Simulation, ABC):
         if schema.KEY_SIMULATION_PRECISION in simulation_cfg:
             payload[schema.KEY_SIMULATION_PRECISION] = real_dtype(simulation_cfg[schema.KEY_SIMULATION_PRECISION]).name
         payload[schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL] = diagnostics_level
-        if diagnostics_level != schema.DIAGNOSTICS_LEVEL_NONE:
-            diagnostic_fields = _normalize_diagnostic_field_specs(
-                self._diagnostic_field_specs_for_payload(diagnostics_level, payload)
-            )
-            if not diagnostic_fields:
-                raise ValueError(f"{type(self).__name__} diagnostics_level={diagnostics_level!r} declared no diagnostics fields.")
-            if schema.KEY_SIMULATION_PRECISION in payload:
-                diagnostic_fields = diagnostic_precision(diagnostic_fields, real_dtype(payload[schema.KEY_SIMULATION_PRECISION]))
-            payload[schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS] = diagnostic_fields
         return payload
+
+    def prepare_diagnostic_fields(self, payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """Declare diagnostic fields from the complete simulation payload.
+
+        The runner calls this after preparation for enabled diagnostics.
+        Validation uses the same declarations to check saved fields.
+        """
+        level = self._normalize_diagnostics_level(payload[schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL])
+        fields = _normalize_diagnostic_field_specs(self._diagnostic_field_specs_for_payload(level, payload))
+        if not fields:
+            raise ValueError(f"{type(self).__name__} diagnostics_level={level!r} declared no diagnostics fields.")
+        return fields
 
     def validate_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
         """Validate simulation-specific persisted ``/simulation`` fields.
@@ -223,8 +223,8 @@ class BaseSimulation(Simulation, ABC):
         """
         self._diagnostics_level_from_payload(simulation_payload)
 
-    def _load_base_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
-        """Bind generic simulation-level state from persisted ``/simulation``."""
+    def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
+        """Load precision and diagnostics level after checking both dataset settings."""
         dtype = real_dtype(simulation_payload.get(schema.KEY_SIMULATION_PRECISION, "float32"))
         level = self._diagnostics_level_from_payload(simulation_payload)
         self._dtype = dtype
@@ -256,13 +256,8 @@ class BaseSimulation(Simulation, ABC):
                 f"{type(self).__name__} diagnostics_level={level!r} requires "
                 f"simulation['{schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS}']."
             )
-        expected_fields = dict(self._diagnostic_field_specs_for_payload(level, simulation_payload))
-        if schema.KEY_SIMULATION_PRECISION in simulation_payload:
-            expected_fields = diagnostic_precision(expected_fields, real_dtype(simulation_payload[schema.KEY_SIMULATION_PRECISION]))
-        if not expected_fields:
-            raise ValueError(f"{type(self).__name__} diagnostics_level={level!r} declared no diagnostics fields.")
+        expected_fields = self.prepare_diagnostic_fields(simulation_payload)
         payload_fields = _normalize_diagnostic_field_specs(simulation_payload[schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS])
-        expected_fields = _normalize_diagnostic_field_specs(expected_fields)
         if payload_fields != expected_fields:
             missing = sorted(set(expected_fields) - set(payload_fields))
             unexpected = sorted(set(payload_fields) - set(expected_fields))
@@ -288,7 +283,11 @@ class BaseSimulation(Simulation, ABC):
         self, level: str, simulation_payload: Mapping[str, Any]
     ) -> Mapping[str, Mapping[str, Any]]:
         """Resolve diagnostic fields from the level and file-wide run settings."""
-        return self._diagnostic_field_specs(level)
+        fields = self._diagnostic_field_specs(level)
+        if schema.KEY_SIMULATION_PRECISION in simulation_payload:
+            dtype = real_dtype(simulation_payload[schema.KEY_SIMULATION_PRECISION])
+            return diagnostic_precision(_normalize_diagnostic_field_specs(fields), dtype)
+        return fields
 
     def _diagnostic_field_specs(self, diagnostics_level: str) -> Mapping[str, Mapping[str, Any]]:
         """Return declared ``/diagnostics`` field specs for one level.

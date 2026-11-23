@@ -108,6 +108,7 @@ ao-predict simulate resume <dataset> [--config <config_yaml>] [--verbose] [--thr
 Behavior:
 - Validates schema.
 - With `--config`, prepares `/simulation`, `/setup`, and `/options` from the YAML config exactly as `simulate init` would and compares those prepared payloads to the existing dataset.
+- Hybrid execution checks the stored adapter version and prediction-input checksum even when `--config` is omitted. A mismatch stops execution before another row runs. Restore the matching inputs and adapter or initialize a new dataset.
 - Fails before running if the dataset does not match the supplied config.
 - Records rows that are failed before the command begins.
 - Runs pending simulations.
@@ -185,7 +186,33 @@ TIPTOP usage:
 - `name: Tiptop` (short form) or `ao_predict.simulation.tiptop:TiptopSimulation`.
 - `config_path`: path to source INI file.
 
-Any extra keys in `simulation` are passed through to the simulation implementation.
+Hybrid accepts `hybrid[mastsel]`, `hybrid[e2e-calibrated]` and
+`hybrid[ho-psf-driven]`. Bare `hybrid` selects MASTSEL. Set `config_path`
+to the chosen model's INI. Relative library paths resolve from the INI
+directory. Select `none`, `validation` or `debug` for `diagnostics_level`.
+
+Save the following as `hybrid.yaml` beside a complete HO PSF-Driven
+`hybrid.ini` with source coordinates, science wavelength and detector
+photon counts covering the observation.
+
+```yaml
+simulation:
+  name: hybrid[ho-psf-driven]
+  config_path: hybrid.ini
+  diagnostics_level: validation
+setup:
+  ee_apertures: {value: [50], unit: mas}
+options:
+  broadcast:
+    zenith_angle: {value: 20, unit: deg}
+```
+
+```bash
+ao-predict simulate init hybrid.yaml --dataset hybrid.h5
+ao-predict simulate run hybrid.h5
+```
+
+Additional simulation settings belong to the selected implementation.
 
 ### `setup`
 
@@ -193,12 +220,13 @@ Core required key:
 - `ee_apertures`
 
 Most simulation-specific setup values are resolved by the simulation implementation (for TIPTOP, usually from INI).
-For TIPTOP-backed and Hybrid simulations, `setup.ngs_magnitude_zeropoint`
-is also required.
-It is the zero-magnitude photon flux per square metre in
-`photon / (m2 s)`. The LO-WFS subaperture area converts it to an effective
-rate in `photon / s`. TIPTOP divides that rate by the LO frame rate to obtain
-photons per frame; Hybrid uses the effective rate directly.
+TIPTOP, MASTSEL and E2E-Calibrated require `setup.ngs_magnitude_zeropoint`,
+the zero-magnitude photon flux in `photon / (m2 s)` used to derive default
+row magnitudes from the INI detector counts. TIPTOP predicts with photons per
+frame and MASTSEL with photons per second per LO-WFS subaperture.
+E2E-Calibrated converts row magnitudes to photons per frame using its saved
+coma and sensing calibration photometry. HO PSF-Driven uses its fixed INI
+zeropoint for default magnitudes and prediction.
 
 Physical setup values use a `{value, unit}` mapping. Field names remain
 unit-free:
@@ -327,6 +355,8 @@ For generation, sampled fields and broadcast fields must not overlap; both enter
 the same simulation-completion and persisted-option validation path.
 
 Atmospheric input note:
+- For TIPTOP and MASTSEL, explicit row `r0` or `seeing` takes precedence over the selected profile's Fried parameter.
+- E2E-Calibrated and HO PSF-Driven use fixed atmospheres. Omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id` for either model. An explicit `setup.atm_wavelength` must match the INI. Both accept `zenith_angle`.
 - `r0` is the canonical persisted option in `/options`.
 - `seeing` is accepted as an input alias (table/broadcast), converted to `r0` using `setup.atm_wavelength`, and is not persisted.
 - If both `r0` and `seeing` are provided for one simulation, they must be consistent.

@@ -25,20 +25,18 @@ from ao_predict.simulation.config import normalize_simulation_config
 from ao_predict.simulation.runner import create_simulation_from_config
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, dtype):
+@pytest.mark.parametrize("requested, dtype", [(np.float32, np.float32), (np.float64, np.float64), (None, np.float64)])
+def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, requested, dtype):
     ini, science, ngs = _write_hybrid_inputs(tmp_path)
-    ini.write_text(ini.read_text() + "\n[hybrid]\nprecision=float64\n")
+    ini.write_text(ini.read_text().replace("[hybrid]", "[hybrid]\nprecision=float64"))
     request = InitDatasetRequest(
         dataset_path=tmp_path / "dataset.h5",
         simulation=SimulationConfig(
             name="Hybrid",
-            dtype=dtype,
+            dtype=requested,
             base_path=str(tmp_path),
             specific_fields={
                 "config_path": ini.name,
-                "science_ho_psf_interpolator_path": science.name,
-                "ngs_ho_metric_interpolator_path": ngs.name,
                 "diagnostics_level": "debug",
             },
         ),
@@ -65,8 +63,9 @@ def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, dty
         def computeTotalResidualMatrix(self, *args, **kwargs):
             return np.stack([np.eye(2), 4 * np.eye(2)])
 
-    monkeypatch.setattr("hybrid_ao_psf._mastsel._load_mavis_lo", lambda: Mavis)
+    monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: Mavis)
     init_dataset(request)
+    validate_dataset_matches_request(request.dataset_path, request)
     store = SimulationStore(request.dataset_path)
     assert store.read_simulation()["precision"] == np.dtype(dtype).name
     assert (
@@ -119,7 +118,7 @@ def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, dty
 @pytest.mark.parametrize("precision_key", ["precision", "Precision"])
 def test_ini_precision_and_typed_override(tmp_path, monkeypatch, precision_key):
     ini, science, ngs = _write_hybrid_inputs(tmp_path)
-    text = ini.read_text() + f"\n[hybrid]\n{precision_key}=float64\n"
+    text = ini.read_text().replace("[hybrid]", f"[hybrid]\n{precision_key}=float64")
     ini.write_text(text, encoding="utf-8")
     reads = []
     read_text = Path.read_text
@@ -134,8 +133,6 @@ def test_ini_precision_and_typed_override(tmp_path, monkeypatch, precision_key):
         "name": "Hybrid",
         "base_path": str(tmp_path),
         "config_path": ini.name,
-        "science_ho_psf_interpolator_path": science.name,
-        "ngs_ho_metric_interpolator_path": ngs.name,
     }
     simulation, payload = create_simulation_from_config(config)
     assert simulation.dtype == np.float64 and payload["precision"] == "float64"

@@ -433,7 +433,13 @@ Behavior:
 - retries only rows that were already failed before the call began
 - does not retry newly failed rows in the same invocation
 
-`save_psfs` is not a resume option. Resumed rows use the storage layout chosen when the dataset was initialized.
+Before Hybrid runs any remaining rows, it checks the stored simulation
+execution version and prediction-input checksum against the installed
+adapter and bound input files. This also applies when `expected_request` is
+omitted. A mismatch requires the original compatible inputs and adapter or a
+new dataset. Use the analysis API to inspect completed results.
+
+Resumed rows use the storage layout chosen when the dataset was initialized.
 
 ### `reset_simulations(dataset_path: str | Path, indexes: list[int] | None = None) -> int`
 
@@ -485,10 +491,12 @@ Raises:
 
 Use `specific_fields` for simulation-specific passthrough keys.
 An explicit `dtype` becomes `simulation.precision`; the mapping/YAML equivalent
-is `precision: float32|float64`. For Hybrid, omission resolves `[hybrid] precision`
-from the source INI, then the float32 default. The effective setting is persisted
-and participates in normal dataset mismatch/resume checks. Shared preprocessing,
-statistics, metadata, PSFs and floating diagnostics use it. Native simulation
+is `precision: float32|float64`. If omitted, Hybrid uses its configured precision.
+AO Predict uses the loaded simulation’s precision for dataset storage. An
+omitted precision field in the saved file represents float32 for new datasets.
+Shared preprocessing, statistics, metadata and PSFs follow the effective
+precision. Diagnostics follow each field's declaration. HO PSF-Driven
+physical diagnostics retain float64 when PSFs use float32. Native simulation
 arithmetic is separate. Other families keep existing defaults when omitted.
 Analysis reads stored arrays without conversion and does not need the providers.
 
@@ -512,13 +520,17 @@ Dataset initialization defaults to `ee_center="image"`. Loading a `/setup`
 without `ee_center` resolves it to `"peak"`. When checking a config against a
 dataset, an omitted `ee_center` uses the dataset's effective value.
 
-For TIPTOP-backed and Hybrid simulations, include
-`specific_fields["ngs_magnitude_zeropoint"]`.
-It is a zero-magnitude photon flux in `photon / (m2 s)`. The LO-WFS
-subaperture area converts it to an effective rate in
-`photon / s`. TIPTOP divides that rate by the LO frame rate to obtain photons
-per frame; Hybrid uses the effective rate directly. Supply the calibration
-appropriate to the simulation's NGS magnitude standard.
+For TIPTOP, MASTSEL and E2E-Calibrated, set
+`specific_fields["ngs_magnitude_zeropoint"]` to the zero-magnitude photon flux
+in `photon / (m2 s)` for the row magnitude standard. AO Predict uses this
+zeropoint to derive default row magnitudes from the INI detector counts.
+
+At prediction time, TIPTOP converts row magnitudes to photons per frame using
+the LO-WFS subaperture area and frame rate. MASTSEL uses the effective rate per
+subaperture in `photon / s`. E2E-Calibrated converts row magnitudes to photons
+per frame using the photometry saved with its coma and sensing calibrations.
+HO PSF-Driven uses its fixed INI zeropoint for both default row magnitudes
+and the conversion to photons per frame.
 
 ### `OptionsConfig`
 
@@ -680,6 +692,8 @@ Notes:
 - If omitted, setup defaults `peak_method` to `gaussian_fit`, `fwhm_summary` to `geom`, and `ee_geometry` to `ensquared`.
 
 Atmospheric input note:
+- For TIPTOP and MASTSEL, each row's explicit Fried parameter or seeing takes precedence over its selected profile's `r0`.
+- For E2E-Calibrated and HO PSF-Driven, omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id`. An explicit `setup.atm_wavelength` must match the fixed atmosphere. All three Hybrid models accept row `zenith_angle`.
 - `r0` is the canonical persisted per-sim atmospheric option.
 - `seeing` is accepted as an input alias and converted to `r0` using `setup.atm_wavelength` before persistence.
 - `seeing` is never persisted in `/options`.
@@ -790,94 +804,36 @@ initialization. The same root seed and normalized recipe replay exactly within
 the producing software environment. The `uniform_mean_mag` built-in currently
 accepts one, two, or three NGS values; other arities fail before drawing.
 
-## Hybrid Interpolation Inputs
+## Hybrid Model Configuration
 
-Hybrid AO PSF owns the science-HO-PSF and NGS-HO-metric interpolation artifact
-contracts. Project code owns conversion from native simulation products into
-`PsfSamples` or `PsfMetricSamples`.
-
-The example below builds the two interpolation artifacts consumed by
-`HybridSimulation` and passes their paths into `SimulationConfig`. Replace the
-placeholder arrays with physically valid processed HO simulation products before
-building production artifacts.
-
-Physical axes are optional when fixed. Hybrid AO PSF stores fixed physical values
-as metadata and makes only multi-value axes active interpolation coordinates.
-Wavelength is PSF-stat metadata for NGS-HO metrics; it is not an NGS
-interpolation coordinate.
-
-### HybridSimulation Interpolator Artifacts
+Select the low-order model with `simulation.name`. Use `hybrid[ho-psf-driven]`, `hybrid[e2e-calibrated]` or `hybrid[mastsel]`. The unqualified `hybrid` selects MASTSEL.
+Supply the library paths in the Hybrid INI.
+Relative library paths use the original INI directory. The dataset stores
+the INI text and its source path.
 
 ```python
-from pathlib import Path
-import numpy as np
-from astropy import units as u
 import ao_predict as aop
-import hybrid_ao_psf as interp
+from astropy import units as u
 
-x = np.asarray([-30.0, 0.0, 30.0, -30.0, 0.0, 30.0, -30.0, 0.0, 30.0], dtype=float) * u.arcsec
-y = np.asarray([-30.0, -30.0, -30.0, 0.0, 0.0, 0.0, 30.0, 30.0, 30.0], dtype=float) * u.arcsec
-ngs_psfs = np.ones((x.size, 100, 100), dtype=np.float32) / 100**2
-science_psfs = np.ones((x.size, 100, 100), dtype=np.float32) / 100**2
-tel_diameter = 8.0 * u.m
-tel_pupil = np.ones((64, 64), dtype=np.float32) * u.one
-
-ngs_samples = interp.PsfSamples(
-    x=x,
-    y=y,
-    psfs=ngs_psfs,
-    wavelength=0.710 * u.um,
-    pixel_scale=5.0 * u.mas,
-    tel_diameter=tel_diameter,
-    tel_pupil=tel_pupil,
+request = aop.InitDatasetRequest(
+    dataset_path="hybrid.h5",
+    simulation=aop.SimulationConfig(
+        name="hybrid[ho-psf-driven]",
+        specific_fields={"config_path": "hybrid.ini", "diagnostics_level": "validation"},
+    ),
+    setup=aop.SetupConfig(ee_apertures=[50] * u.mas),
+    options=aop.OptionsConfig(option_arrays={"zenith_angle": [20] * u.deg}),
 )
-
-ngs_interpolator_path = Path("ngs_ho_metric_interpolator.pkl")
-interp.save_psf_metric_interpolator(
-    interp.build_psf_metric_interpolator_from_psfs(ngs_samples),
-    ngs_interpolator_path,
-)
-
-science_samples = interp.PsfSamples(
-    x=x,
-    y=y,
-    psfs=science_psfs,
-    wavelength=2.179 * u.um,
-    pixel_scale=5.0 * u.mas,
-    tel_diameter=tel_diameter,
-    tel_pupil=tel_pupil,
-)
-
-science_interpolator_path = Path("science_ho_psf_interpolator.pkl")
-interp.save_psf_interpolator(
-    interp.build_psf_interpolator(science_samples),
-    science_interpolator_path,
-)
-
-hybrid_simulation = aop.SimulationConfig(
-    name="Hybrid",
-    base_path=".",
-    specific_fields={
-        "config_path": "mastsel.ini",
-        "science_ho_psf_interpolator_path": str(science_interpolator_path),
-        "ngs_ho_metric_interpolator_path": str(ngs_interpolator_path),
-        "non_psd_policy": "error",
-    },
-)
+aop.init_dataset(request)
+aop.run_simulations_by_state(request.dataset_path)
 ```
 
-To make zenith/airmass active, provide `zenith_angle` with one value per
-source plane. For Science-HO wavelength or zenith/airmass interpolation, supply
-per-plane `wavelength`, `pixel_scale`, and optionally `zenith_angle`,
-and shape `psfs` as `(planes, field points, psf_y, psf_x)`. Metric builders
-select linear interpolation for complete rectangular field grids and a fixed
-RBF method for scattered samples. No interpolation configuration is required.
-
-The AO Predict adapter reuses loaded providers across option rows. The
-`non_psd_policy` field accepts `error` (default) or `clip` for materially
-non-positive-semidefinite Ctot matrices; scientific handling is implemented by
-Hybrid AO PSF. For standalone INI, engine, builder, and artifact details, use
-the [Hybrid AO PSF project](https://github.com/nvnunes/hybrid-ao-psf).
+This example uses the science wavelength, source coordinates and detector
+photon counts from the supplied HO PSF-Driven INI. Choose `none`,
+`validation` or `debug` for `diagnostics_level`. See the
+[Hybrid adapter reference](reference/simulation/hybrid.md) for field
+allocation and [Hybrid AO PSF](https://github.com/nvnunes/hybrid-ao-psf)
+for model settings and input formats.
 
 ## Error Behavior
 

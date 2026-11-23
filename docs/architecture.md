@@ -127,8 +127,10 @@ dimensionless scientific values use `1`.
 the nominal LO-WFS subaperture area `(telescope_diameter / n_channels)^2`
 converts it to an effective photon rate. Dividing by LO frame rate gives
 photons per frame for TIPTOP. AO Predict passes active magnitudes and its
-setup zeropoint to Hybrid AO PSF, which resolves the WFS-effective
-`photon / s` rate before MASTSEL and records it in the Hybrid result. Direct
+setup zeropoint to MASTSEL, which resolves the WFS-effective `photon / s`
+rate and records it in the Hybrid result. HO PSF-Driven owns its effective
+zeropoint in its INI. AO Predict uses that value for converting default
+photon counts into magnitudes and sends the magnitudes to the model. Direct
 Hybrid requests may instead supply the effective rate. The TIPTOP adapter
 converts magnitudes in AO Predict.
 Instrument-specific magnitude standards and calibration values are supplied
@@ -413,13 +415,10 @@ enforce the same persisted rule.
 
 Dataset initialization writes `peak_method` for peak estimation and
 `ee_center` for EE aperture placement. Loading a `/setup` without
-`ee_center` resolves it to `peak`. AO Predict requires supported field names,
-explicit unit attributes, and Hybrid AO PSF-format interpolator files
-for execution. The Hybrid
-adapter's absent `non_psd_policy` field is read as its `error` default; this
-does not change existing field meanings. Completed datasets remain readable
-without loading referenced interpolation files. Other contract changes require
-an explicit migration of owned data.
+`ee_center` resolves it to `peak`. Hybrid execution contract 0.0.3 stores the source INI text and path, the checksum of the model’s prediction inputs, and the resolved precision when required. Hybrid AO PSF interprets these
+settings. Execution checks the adapter version and prediction-input checksum
+before loading a model. Completed datasets from earlier contracts remain readable through
+the analysis API without access to their model inputs.
 
 ## Simulation Lifecycle
 
@@ -444,13 +443,28 @@ follows that lifecycle.
 ### Hybrid Adapter Boundary
 
 `HybridSimulation` is AO Predict's public Hybrid dataset adapter and defines
-its persisted dataset identity. It owns configured upstream file references,
-setup/options resolution, photometry, reusable loaded-provider
-binding, calculation of AO statistics, and diagnostic field declarations. One
-protected `_resolve_hybrid_inputs()` hook returns the observation request,
-science provider, configured MASTSEL model and AO active-star slot mask.
-Downstream instrument adapters may replace instrument-resolved request values,
-wrap a provider, or set a correction on the MASTSEL model.
+its persisted dataset identity. Its responsibilities include
+setup/options resolution, photometry, calculation of AO statistics and batch
+diagnostic field allocation. The protected `_build_request(context)` hook returns a
+`HybridRequest` for one row. `run()` passes it to the model bound at load time. The model holds the
+science HO provider across rows and evaluates it during prediction. For MASTSEL,
+AO Predict resolves the atmospheric profile and effective Fried parameter for
+each row. Hybrid receives these quantities and the observation geometry and
+constructs the native configuration from its parsed base INI.
+`BaseSimulation` records an explicitly supplied precision.
+`ConfigBackedSimulation` records the configuration text and its resolved path.
+`TiptopConfigBackedSimulation` parses that text. The runner resolves the simulation class using the part of `simulation.name` before any bracketed selector.
+`HybridSimulation` reads that selector from the original name and records its choice as `/simulation/lo_model`. Once preparation returns,
+the runner requests any enabled diagnostic declarations for the completed payload.
+
+Each simulation class loads its own state through `load_simulation_payload()`.
+`BaseSimulation` retains precision and diagnostics level,
+`ConfigBackedSimulation` retains the saved text, and
+`TiptopConfigBackedSimulation` retains the parsed INI for setup and option defaults. The Hybrid adapter passes that INI and the requested precision
+to Hybrid’s configuration loader, then asks its factory to construct the model.
+The adapter retains the new model once the parent settings bind successfully.
+Downstream instrument adapters can wrap the science provider or set a MASTSEL
+correction in `_customize_model()` when the simulation payload loads. AO Predict supplies the setup's effective zeropoint on observations whose model accepts it.
 The AO Predict base adapter alone calls `hybrid_ao_psf.simulate()` once per
 option row and maps its result to AO fields.
 It forwards the correction unchanged. Hybrid AO PSF owns callback execution,
@@ -460,9 +474,8 @@ and any simulation-level metadata it appends during payload preparation.
 Hybrid AO PSF owns interpolation evaluation, effective MASTSEL translation
 and execution, Ctot conditioning, finite-field blur, jitter, and scientific
 diagnostics. The AO adapter passes the requested level to Hybrid and uses the fields Hybrid
-declares. AO Predict aligns per-star diagnostics to the batch NGS slots and
-passes the values to AO Core for storage. The simulation setting
-`non_psd_policy` selects `error` or `clip` and defaults to `error`.
+declares. AO Predict reads `ngs_used` from the option row to align per-star diagnostics with batch NGS slots and
+passes the values to AO Core for storage.
 
 Completed AO Predict datasets are readable with their persisted class identity
 and field meanings without loading the referenced interpolator files.
@@ -546,11 +559,11 @@ docstrings, follow the shared Python-development guidance.
 calculations and storage. `SimulationConfig.dtype` maps to that key. Hybrid
 resolves omission from its INI, then the float32 default, and persists the result
 before allocation. Other families keep their existing default when omitted.
-The generic precision validator does not import Hybrid. BaseSimulation binds
-the setting for preprocessing, PSF measurements, result metadata and floating
-diagnostics;
-direct Simulation implementations must expose their bound `dtype`. Native
-engines keep their own arithmetic. Training/prediction precision is unchanged.
+BaseSimulation binds the setting for preprocessing, PSF measurements and
+result metadata. Diagnostic buffers use each field's declared dtype. HO
+PSF-Driven declares physical diagnostics as float64 at either PSF precision.
+Direct Simulation implementations must expose their bound `dtype`. Native
+engines keep their own arithmetic.
 
 New buffers follow the bound precision, including lazy PSF allocation and row
 clearing. Normal configuration matching rejects a changed precision on resume.

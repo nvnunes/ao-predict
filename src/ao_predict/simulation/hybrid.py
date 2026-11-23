@@ -3,44 +3,33 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from configparser import ConfigParser
-from copy import deepcopy
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
-from ao_core.io.ini import parse_ini, resolve_ini_path
+from ao_core.models.config import AtmosphereConfig
 from astropy import units as u
 from hybrid_ao_psf import (
+    DEFAULT_LO_MODEL,
+    BaseModel,
     DiagnosticsLevel,
-    E2ECalibratedModel,
+    HybridConfiguration,
     HybridRequest,
     HybridResult,
-    LowOrderModel,
-    MastselModel,
-    NonPsdPolicy,
-    PsfInterpolator,
-    PsfMetricInterpolator,
-    PsfProvider,
-    diagnostic_fields,
     diagnostic_values,
-    load_e2e_calibrated_model,
-    load_psf_interpolator,
-    load_psf_metric_interpolator,
+    load_model,
+    load_model_configuration,
     simulate,
 )
 
-from .._precision import real_dtype
+from .._precision import diagnostic_precision
 from .._units import quantity_value
 from . import atm, schema
 from .base import BaseSimulationSetup, PsfParameters, _normalize_diagnostic_field_specs
+from .config import _split_simulation_name
 from .coordinates import polar_to_cartesian
 from .interfaces import SimulationContext, SimulationSetup
-from .tiptop_config_backed import (
-    TiptopConfigBackedSimulation,
-    _serialize_parser,
-)
+from .tiptop_config_backed import TiptopConfigBackedSimulation
 
 
 @dataclass(frozen=True)
@@ -66,65 +55,6 @@ class HybridDiagnosticsContext:
     ngs_used: np.ndarray
 
 
-@dataclass(frozen=True)
-class HybridResolvedInputs:
-    """Atomic upstream inputs returned by the downstream extension seam.
-
-    Subclasses may call ``HybridSimulation._resolve_hybrid_inputs()`` and
-    replace instrument-owned request values or wrap a provider. The upstream
-    engine call and AO result mapping remain owned by ``HybridSimulation``.
-
-    Attributes:
-        request: Fully resolved request for one upstream simulation.
-        science_psfs: Loaded reusable science-HO-PSF provider.
-        lo_model: Prepared low-order model with its NGS metric provider.
-        ngs_used: AO slot mask corresponding to the active request vectors.
-    """
-
-    request: HybridRequest
-    science_psfs: PsfProvider
-    lo_model: MastselModel | E2ECalibratedModel
-    ngs_used: np.ndarray
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.request, HybridRequest):
-            raise TypeError("request must be a HybridRequest.")
-        if not isinstance(self.science_psfs, PsfProvider):
-            raise TypeError("science_psfs must implement PsfProvider.")
-        if not isinstance(self.lo_model, (MastselModel, E2ECalibratedModel)):
-            raise TypeError("lo_model must be a supported Hybrid low-order model.")
-        ngs_used = np.asarray(self.ngs_used, dtype=bool).reshape(-1).copy()
-        if int(np.count_nonzero(ngs_used)) != len(self.request.ngs_positions):
-            raise ValueError("ngs_used active count must match the Hybrid request.")
-        ngs_used.setflags(write=False)
-        object.__setattr__(self, "ngs_used", ngs_used)
-
-
-@dataclass(frozen=True)
-class _ActiveNgs:
-    r: u.Quantity
-    theta: u.Quantity
-    x: u.Quantity
-    y: u.Quantity
-    magnitude: u.Quantity
-
-
-@dataclass(frozen=True)
-class _InterpolatorFileCacheKey:
-    path: str
-    size_bytes: int
-    modified_ns: int
-    dtype: str
-
-
-_NGS_HO_METRIC_INTERPOLATOR_CACHE: dict[
-    _InterpolatorFileCacheKey, PsfMetricInterpolator
-] = {}
-_SCIENCE_HO_PSF_INTERPOLATOR_CACHE: dict[
-    _InterpolatorFileCacheKey, PsfInterpolator
-] = {}
-
-
 class HybridSimulation(TiptopConfigBackedSimulation):
     """AO Predict adapter over the standalone Hybrid AO PSF engine.
 
@@ -133,24 +63,17 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     owns provider evaluation, low-order prediction, Ctot handling, finite-field
     blur, jitter, and the scientific diagnostics for each level.
 
-    Configuration requires ``config_path``, ``science_ho_psf_interpolator_path``,
-    and ``ngs_ho_metric_interpolator_path``. Paths are resolved against
-    ``simulation.base_path`` when supplied. An explicit ``simulation.precision``
-    overrides the precision in the base INI. The default is ``float32``.
-    ``[hybrid] LOModel`` selects MASTSEL or E2E-Calibrated. The fitted
-    model files and matching NGS metrics are supplied in ``[inputs]``.
+    The INI at ``config_path`` supplies Hybrid's model settings and library paths.
+    The dataset's explicit precision overrides the precision in the INI.
     """
 
-    _VERSION = "0.0.1"
+    _VERSION = "0.0.3"
+    accepts_name_selector = True
 
     EXTRA_STAT_JITTER = "jitter"
-    KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH = "science_ho_psf_interpolator_path"
-    KEY_NGS_HO_METRIC_INTERPOLATOR_PATH = "ngs_ho_metric_interpolator_path"
-    KEY_E2E_CONFIG_PATH = "e2e_config_path"
-    KEY_NON_PSD_POLICY = "non_psd_policy"
-    KEY_RUNTIME_EFFECTIVE_PARSER = "effective_parser"
+    KEY_LO_MODEL = "lo_model"
+    KEY_PREDICTION_INPUTS_CHECKSUM = "prediction_inputs_checksum"
     KEY_RUNTIME_RESULT = "hybrid_result"
-    KEY_RUNTIME_NGS_USED = "hybrid_ngs_used"
 
     @property
     def extra_stat_fields(self) -> Mapping[str, u.UnitBase]:
@@ -165,180 +88,121 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     def __init__(self) -> None:
         """Initialize unbound Hybrid simulation state."""
         super().__init__()
-        self._science_ho_psf_interpolator_path: Path | None = None
-        self._ngs_ho_metric_interpolator_path: Path | None = None
-        self._ngs_ho_metric_interpolator: PsfMetricInterpolator | None = None
-        self._science_ho_psf_interpolator: PsfInterpolator | None = None
-        self._non_psd_policy = NonPsdPolicy.ERROR
-        self._e2e_config_path: Path | None = None
-        self._e2e_model: E2ECalibratedModel | None = None
+        self._model: BaseModel | None = None
+        self._diagnostic_fields = {}
 
     @property
-    def science_ho_psf_interpolator(self) -> PsfInterpolator:
-        """Return the configured science-HO-PSF interpolator."""
-        return self._get_science_ho_psf_interpolator()
-
-    @property
-    def ngs_ho_metric_interpolator(self) -> PsfMetricInterpolator:
-        """Return the configured NGS-HO-metric interpolator."""
-        return self._get_ngs_ho_metric_interpolator()
-
-    def _get_science_ho_psf_interpolator(self) -> PsfInterpolator:
-        """Return the process-cached upstream science provider."""
-        if (
-            self._science_ho_psf_interpolator is None
-            or self._science_ho_psf_interpolator.dtype != self.dtype
-        ):
-            if self._science_ho_psf_interpolator_path is None:
-                raise TypeError("HybridSimulation science-HO-PSF interpolator path is not configured.")
-            self._science_ho_psf_interpolator = _get_cached_science_ho_psf_interpolator(
-                self._science_ho_psf_interpolator_path, self.dtype
-            )
-        return self._science_ho_psf_interpolator
-
-    def _get_ngs_ho_metric_interpolator(self) -> PsfMetricInterpolator:
-        """Return the cached NGS-HO-metric interpolator for runtime use."""
-        if (
-            self._ngs_ho_metric_interpolator is None
-            or self._ngs_ho_metric_interpolator.dtype != self.dtype
-        ):
-            if self._ngs_ho_metric_interpolator_path is None:
-                raise TypeError("HybridSimulation NGS-HO-metric interpolator path is not configured.")
-            self._ngs_ho_metric_interpolator = _get_cached_ngs_ho_metric_interpolator(
-                self._ngs_ho_metric_interpolator_path, self.dtype
-            )
-        return self._ngs_ho_metric_interpolator
+    def _bound_model(self) -> BaseModel:
+        """Return the active model after the simulation payload has loaded."""
+        if self._model is None:
+            raise TypeError("Hybrid model is not configured. Call load_simulation_payload() first.")
+        return self._model
 
     # Simulation payload lifecycle
 
-    def _build_config_backed_payload(
+    def prepare_simulation_payload(
         self,
         base_simulation_payload: Mapping[str, Any],
         simulation_cfg: Mapping[str, Any],
-        config_text: str,
-    ) -> Mapping[str, Any]:
-        """Resolve Hybrid settings and validate interpolators before persisting.
-
-        The base lifecycle supplies the original INI text. Precision
-        is resolved before loading the science interpolator because its dtype
-        forms part of the interpolator cache key.
-        """
-        simulation_cfg = dict(simulation_cfg)
-        parser = parse_ini(config_text)
-        model = _configured_lo_model(parser)
-        if self.KEY_E2E_CONFIG_PATH in simulation_cfg:
-            raise ValueError("e2e_config_path is derived from the Hybrid INI.")
-        if model is LowOrderModel.E2E_CALIBRATED:
-            source = self._resolve_config_path(simulation_cfg).resolve()
-            simulation_cfg[self.KEY_E2E_CONFIG_PATH] = str(source)
-            simulation_cfg.setdefault(
-                schema.KEY_SIMULATION_PRECISION,
-                parser.get("settings", "Precision", fallback="float32"),
+    ) -> dict[str, Any]:
+        """Record the selected model and its prediction inputs checksum."""
+        supported = {
+            schema.KEY_SIMULATION_NAME, schema.KEY_CFG_SIMULATION_BASE_PATH, self.KEY_SETUP_CONFIG_PATH,
+            schema.KEY_SIMULATION_PRECISION, schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL,
+        }
+        unsupported = simulation_cfg.keys() - supported
+        if unsupported:
+            raise ValueError(
+                f"Unsupported Hybrid simulation settings: {', '.join(sorted(unsupported))}. "
+                "Select the model with simulation.name='hybrid[model]' and set library paths "
+                "and model settings in the INI at config_path."
             )
-        elif schema.KEY_SIMULATION_PRECISION not in simulation_cfg:
-            mastsel_parser = ConfigParser(interpolation=None)
-            mastsel_parser.read_string(config_text)
-            simulation_cfg[schema.KEY_SIMULATION_PRECISION] = mastsel_parser.get(
-                "hybrid", "precision", fallback="float32"
-            )
-        simulation_cfg[self.KEY_NON_PSD_POLICY] = _normalize_non_psd_policy(
-            simulation_cfg.get(
-                self.KEY_NON_PSD_POLICY,
-                NonPsdPolicy.ERROR.value,
-            )
-        ).value
-        science_path = self._resolve_required_file_path(simulation_cfg, self.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH)
-        ngs_path = self._resolve_required_file_path(simulation_cfg, self.KEY_NGS_HO_METRIC_INTERPOLATOR_PATH)
-        _get_cached_science_ho_psf_interpolator(
-            science_path, real_dtype(simulation_cfg[schema.KEY_SIMULATION_PRECISION])
-        )
-        if model is LowOrderModel.E2E_CALIBRATED:
-            _validate_e2e_ngs_metrics(parser, source, ngs_path)
-        load_psf_metric_interpolator(ngs_path)
-        simulation_cfg[self.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH] = str(science_path)
-        simulation_cfg[self.KEY_NGS_HO_METRIC_INTERPOLATOR_PATH] = str(ngs_path)
-        return super()._build_config_backed_payload(
-            base_simulation_payload, simulation_cfg, config_text
-        )
+        payload = super().prepare_simulation_payload(base_simulation_payload, simulation_cfg)
+        _, selector = _split_simulation_name(simulation_cfg.get("name", self.name))
+        payload[self.KEY_LO_MODEL] = selector or DEFAULT_LO_MODEL
+        configuration = self._load_model_configuration(payload)
+        payload[self.KEY_PREDICTION_INPUTS_CHECKSUM] = configuration.prediction_inputs_checksum()
+        return payload
 
     def validate_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
-        """Validate persisted Hybrid simulation payload without binding state.
-
-        Args:
-            simulation_payload: Candidate persisted ``/simulation`` payload.
-
-        Raises:
-            TypeError: If payload fields have invalid types.
-            ValueError: If the base INI or required file path fields are invalid.
-            FileNotFoundError: If a persisted interpolator file path is
-                missing.
-        """
+        """Validate the dataset and ask Hybrid to check its prediction inputs."""
         super().validate_simulation_payload(simulation_payload)
-        _non_psd_policy_from_payload(simulation_payload)
-        science_path = self._get_required_payload_path(simulation_payload, self.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH)
-        ngs_path = self._get_required_payload_path(simulation_payload, self.KEY_NGS_HO_METRIC_INTERPOLATOR_PATH)
-        _get_cached_science_ho_psf_interpolator(
-            science_path, real_dtype(simulation_payload.get(schema.KEY_SIMULATION_PRECISION, "float32"))
-        )
-        load_psf_metric_interpolator(ngs_path)
-        self._checked_e2e_config_path(simulation_payload, ngs_path)
+        configuration = self._load_model_configuration(simulation_payload)
+        expected = simulation_payload.get(self.KEY_PREDICTION_INPUTS_CHECKSUM)
+        if expected is None:
+            raise ValueError("Missing Hybrid prediction_inputs_checksum in the simulation payload.")
+        if configuration.prediction_inputs_checksum() != expected:
+            raise ValueError("Hybrid prediction inputs have changed since dataset preparation.")
+        configuration.validate_prediction_inputs()
 
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
-        """Bind base INI plus science and NGS file paths.
+        """Construct the Hybrid model and retain it after the parent settings load."""
+        configuration = self._load_model_configuration(simulation_payload)
+        model = load_model(configuration)
+        model = self._customize_model(model, simulation_payload)
+        if not isinstance(model, BaseModel):
+            raise TypeError("_customize_model() must return a Hybrid model.")
 
-        Binding is atomic with respect to validation of payload-owned state:
-        the base INI and required file paths are validated before instance
-        state is updated. Interpolator files are loaded lazily by runtime
-        getters near their use sites.
+        fields = _normalize_diagnostic_field_specs(simulation_payload.get(schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS, {}))
+        super().load_simulation_payload({**simulation_payload, schema.KEY_SIMULATION_PRECISION: configuration.dtype.name})
+        self._model = model
+        self._diagnostic_fields = fields
 
-        Args:
-            simulation_payload: Persisted ``/simulation`` payload read from
-                dataset storage.
+    def _load_model_configuration(self, payload: Mapping[str, Any]) -> HybridConfiguration:
+        """Resolve the selected model's configuration from the saved simulation payload."""
+        lo_model = payload[self.KEY_LO_MODEL]
+        ini = self._payload_ini(payload, payload[self.KEY_CONFIG_SOURCE_PATH])
+        dtype = payload.get(schema.KEY_SIMULATION_PRECISION)
+        return load_model_configuration(lo_model, ini, dtype=dtype)
 
-        Raises:
-            TypeError: If payload fields have invalid types.
-            ValueError: If the base INI or interpolator files are invalid.
-            FileNotFoundError: If a persisted interpolator file path is
-                missing.
+    def _customize_model(self, model: BaseModel, simulation_payload: Mapping[str, Any]) -> BaseModel:
+        """Return the newly constructed model with any instrument-specific adjustments.
+
+        Attach instrument state to the returned model. The simulation keeps
+        its current model until payload validation and binding succeed.
         """
-        base_config_text = self._get_required_base_config_text(simulation_payload)
-        base_config = self._prepare_base_config_binding(base_config_text)
-        non_psd_policy = _non_psd_policy_from_payload(simulation_payload)
-        science_path = self._get_required_payload_path(simulation_payload, self.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH)
-        ngs_path = self._get_required_payload_path(simulation_payload, self.KEY_NGS_HO_METRIC_INTERPOLATOR_PATH)
-        e2e_config_path = self._checked_e2e_config_path(simulation_payload, ngs_path)
-        self._load_base_simulation_payload(simulation_payload)
-        self._base_config_text = base_config_text
-        self._bind_base_config(base_config)
-        self._science_ho_psf_interpolator_path = science_path
-        self._ngs_ho_metric_interpolator_path = ngs_path
-        self._science_ho_psf_interpolator = None
-        self._ngs_ho_metric_interpolator = None
-        self._non_psd_policy = non_psd_policy
-        self._e2e_config_path = e2e_config_path
-        self._e2e_model = None
-
-    def _checked_e2e_config_path(
-        self, simulation_payload: Mapping[str, Any], ngs_path: Path,
-    ) -> Path | None:
-        """Resolve the INI source and check it against the persisted run settings."""
-        config_text = self._get_required_base_config_text(simulation_payload)
-        parser = parse_ini(config_text)
-        if _configured_lo_model(parser) is LowOrderModel.MASTSEL:
-            if self.KEY_E2E_CONFIG_PATH in simulation_payload:
-                raise ValueError("MASTSEL cannot use e2e_config_path.")
-            return None
-        source = self._get_required_payload_path(simulation_payload, self.KEY_E2E_CONFIG_PATH)
-        if source.read_text(encoding="utf-8") != config_text:
-            raise ValueError(f"E2E-Calibrated INI changed since dataset preparation: {source}")
-        _validate_e2e_ngs_metrics(parser, source, ngs_path)
-        return source
+        return model
 
     def _config_file_description(self) -> str:
         """Return the user-facing description for missing Hybrid INI errors."""
         return "Hybrid INI file"
 
     # Setup payload lifecycle
+
+    def prepare_setup_payload(
+        self, base_setup_payload: Mapping[str, Any], setup_cfg: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Prepare setup from the INI and reject explicit profiles for a fixed-atmosphere model."""
+        if schema.KEY_SETUP_ATM_PROFILES in setup_cfg:
+            self._check_atmosphere_override("setup.atm_profiles")
+        model = self._bound_model
+        key = self.KEY_SETUP_NGS_MAGNITUDE_ZEROPOINT
+        if key not in base_setup_payload and key not in setup_cfg and model.fixed_ngs_magnitude_zeropoint is not None:
+            base_setup_payload = {**base_setup_payload, key: model.fixed_ngs_magnitude_zeropoint}
+        payload = super().prepare_setup_payload(base_setup_payload, setup_cfg)
+        if schema.KEY_SETUP_ATM_WAVELENGTH in setup_cfg and not model.accepts_observation_atmosphere:
+            wavelength = payload[schema.KEY_SETUP_ATM_WAVELENGTH]
+            nominal = self._setup_atmosphere().reference_wavelength
+            if not u.isclose(wavelength, nominal, rtol=1e-7, atol=0 * u.m):
+                raise ValueError(
+                    f"{model.kind.value} uses a fixed atmosphere at {nominal}. "
+                    "setup.atm_wavelength must match the model atmosphere."
+                )
+        return payload
+
+    def _setup_atmosphere(self) -> AtmosphereConfig | None:
+        """Use the model's nominal atmosphere when its inputs provide one."""
+        if self._model is not None:
+            atmosphere = self._model.nominal_atmosphere
+            if atmosphere is not None:
+                return atmosphere
+        return super()._setup_atmosphere()
+
+    def _check_atmosphere_override(self, field: str) -> None:
+        """Reject an explicit atmosphere input before INI defaults are applied."""
+        model = self._bound_model
+        if not model.accepts_observation_atmosphere:
+            raise ValueError(f"{model.kind.value} uses a fixed atmosphere. Omit {field} from the dataset request.")
 
     def _parse_setup_payload(self, setup_payload: Mapping[str, Any]) -> HybridSetup:
         """Parse and validate Hybrid persisted ``/setup`` without binding it.
@@ -366,16 +230,36 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             TypeError: If persisted setup field types are invalid.
             ValueError: If required setup fields are missing or invalid.
         """
-        self._load_base_setup_payload(setup_payload, HybridSetup)
+        self._setup = self._parse_setup_payload(setup_payload)
+
+    def _setup_zeropoint(self, setup: HybridSetup, dtype: np.dtype) -> u.Quantity:
+        """Supply the setup's zero-magnitude photon flux at the simulation precision."""
+        return setup.ngs_magnitude_zeropoint.astype(dtype)
+
+    # Options payload lifecycle
+
+    def prepare_options_payload(
+        self,
+        num_sims: int,
+        setup_payload: Mapping[str, Any],
+        base_options_payload: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Apply INI defaults after checking explicit atmosphere options against the bound model."""
+        for key in (schema.KEY_OPTION_R0, schema.KEY_OPTION_SEEING, schema.KEY_OPTION_ATM_PROFILE_ID):
+            if key in base_options_payload:
+                self._check_atmosphere_override(f"options.{key}")
+        fixed_zeropoint = self._bound_model.fixed_ngs_magnitude_zeropoint
+        if fixed_zeropoint is not None:
+            setup_payload = {**setup_payload, self.KEY_SETUP_NGS_MAGNITUDE_ZEROPOINT: fixed_zeropoint}
+        return super().prepare_options_payload(num_sims, setup_payload, base_options_payload)
 
     # Runtime lifecycle
 
     def _create_runtime_context(self, index: int, options: dict[str, Any], setup: SimulationSetup) -> dict[str, Any]:
         """Create runtime scratch state for one Hybrid simulation.
 
-        This resolves AO-owned active-star, atmosphere, and photometry inputs
-        and checks their coordinate ranges through provider evaluation. It does
-        not invoke the upstream simulation engine.
+        Select the active stars and retain the model bound for this setup.
+        Hybrid checks provider coverage when evaluating the observation in run().
 
         Args:
             index: Zero-based simulation index.
@@ -384,34 +268,19 @@ class HybridSimulation(TiptopConfigBackedSimulation):
 
         Returns:
             Runtime scratch mapping with active NGS coordinates and magnitudes,
-            plus the row's parser when using MASTSEL.
+            plus the model that will evaluate the observation.
 
         Raises:
             TypeError: If ``setup`` is not ``HybridSetup``.
-            ValueError: If required runtime options are missing, malformed, or
-                outside the sampled interpolation region or coordinate ranges.
+            ValueError: If required row options are missing or malformed.
         """
-        del index
         if not isinstance(setup, HybridSetup):
             raise TypeError("HybridSimulation setup must be HybridSetup.")
-        active_ngs = self._active_ngs_from_options(options)
-        wavelength = _require_option_scalar(options, schema.KEY_OPTION_WAVELENGTH)
-        zenith_angle = _require_option_scalar(options, schema.KEY_OPTION_ZENITH_ANGLE)
-        science_psf_interpolator = self.science_ho_psf_interpolator
-        science_psf_interpolator.evaluate(
-            zenith_angle=zenith_angle,
-            wavelength=wavelength,
-            x=science_psf_interpolator.x[:1],
-            y=science_psf_interpolator.y[:1],
-        )
-        self._get_ngs_ho_metric_interpolator().evaluate(
-            zenith_angle=zenith_angle,
-            x=active_ngs.x,
-            y=active_ngs.y,
-        )
-        runtime = {"active_ngs": active_ngs}
-        if self._e2e_config_path is None:
-            runtime[self.KEY_RUNTIME_EFFECTIVE_PARSER] = self._build_runtime_mastsel_parser(setup, options)
+        model = self._bound_model
+        runtime = super()._create_runtime_context(index, options, setup)
+        if runtime["active_ngs"].r.size == 0:
+            raise ValueError("HybridSimulation requires at least one active NGS.")
+        runtime["model"] = model
         return runtime
 
     def run(self, context: SimulationContext) -> None:
@@ -424,84 +293,46 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             TypeError: If ``context.setup`` has the wrong concrete type.
             ValueError: If resolved request values or upstream results are
                 invalid.
-            RuntimeError: If the upstream MASTSEL execution fails.
+            RuntimeError: If Hybrid prediction fails.
         """
-        resolved = self._resolve_hybrid_inputs(context)
-        result = simulate(
-            resolved.request,
-            resolved.science_psfs,
-            lo_model=resolved.lo_model,
-        )
-        context.runtime[self.KEY_RUNTIME_RESULT] = result
-        context.runtime[self.KEY_RUNTIME_NGS_USED] = resolved.ngs_used
+        request = self._build_request(context)
+        if len(request.ngs_positions) != context.runtime["active_ngs"].r.size:
+            raise ValueError("The Hybrid request must include each active NGS.")
+        context.runtime[self.KEY_RUNTIME_RESULT] = simulate(request, lo_model=context.runtime["model"])
 
-    def _resolve_hybrid_inputs(
-        self,
-        context: SimulationContext,
-    ) -> HybridResolvedInputs:
-        """Resolve the one protected downstream extension bundle.
+    def _build_request(self, context: SimulationContext) -> HybridRequest:
+        """Build the observation for one row using its resolved science positions and active NGSs.
 
-        Subclasses may call this implementation and return a replaced request
-        or wrapped provider, or supply a Ctot correction for instrument-owned
-        policy. They must not execute
-        the engine or reinterpret its result. This method borrows the loaded
-        immutable providers and does not mutate persisted setup or options.
+        Instrument adapters may adjust observation values. The returned request
+        must preserve the active stars and their row order.
 
         Args:
-            context: Runtime context produced by ``create()``.
+            context: Row context produced by ``create()``.
 
         Returns:
-            Atomic upstream request, provider, and AO NGS-slot mapping bundle.
-
-        Raises:
-            TypeError: If the bound setup or runtime scratch state is invalid.
-            ValueError: If required option or photometry values are invalid.
+            Request for the Hybrid model bound to this row.
         """
         setup = self._resolved_science_setup(context)
         if not isinstance(setup, HybridSetup):
             raise TypeError("context.setup must be HybridSetup.")
         options = context.options
-        active_ngs = context.runtime.get("active_ngs")
-        if not isinstance(active_ngs, _ActiveNgs):
-            active_ngs = self._active_ngs_from_options(options)
+        active_ngs = context.runtime["active_ngs"]
+        ngs_x, ngs_y = polar_to_cartesian(active_ngs.r, active_ngs.theta)
+        model = context.runtime["model"]
+        atmosphere = self._resolve_atmosphere(setup, options) if model.accepts_observation_atmosphere else None
         science_x, science_y = polar_to_cartesian(setup.sci_r, setup.sci_theta)
-        return HybridResolvedInputs(
-            request=HybridRequest(
-                dtype=self.dtype,
-                science_positions=np.column_stack((science_x, science_y)),
-                ngs_positions=np.column_stack((active_ngs.x, active_ngs.y)),
-                ngs_magnitude=active_ngs.magnitude,
-                wavelength=_require_option_scalar(
-                    options,
-                    schema.KEY_OPTION_WAVELENGTH,
-                ),
-                zenith_angle=_require_option_scalar(
-                    options,
-                    schema.KEY_OPTION_ZENITH_ANGLE,
-                ),
-                diagnostics_level=DiagnosticsLevel(self.diagnostics_level),
+        return HybridRequest(
+            dtype=self.dtype,
+            science_positions=np.column_stack((science_x, science_y)),
+            ngs_positions=np.column_stack((ngs_x, ngs_y)),
+            ngs_magnitude=active_ngs.magnitude,
+            ngs_magnitude_zeropoint=(
+                self._setup_zeropoint(setup, self.dtype) if model.fixed_ngs_magnitude_zeropoint is None else None
             ),
-            science_psfs=self._get_science_ho_psf_interpolator(),
-            lo_model=self._resolve_lo_model(context, setup),
-            ngs_used=_ngs_used_mask(options),
-        )
-
-    def _resolve_lo_model(
-        self, context: SimulationContext, setup: HybridSetup,
-    ) -> MastselModel | E2ECalibratedModel:
-        """Reuse the fitted model or prepare MASTSEL for this row's atmosphere."""
-        if self._e2e_config_path is not None:
-            if self._e2e_model is None:
-                self._e2e_model = load_e2e_calibrated_model(self._e2e_config_path, dtype=self.dtype)
-            return self._e2e_model
-        parser = context.runtime.get(self.KEY_RUNTIME_EFFECTIVE_PARSER)
-        if not isinstance(parser, ConfigParser):
-            raise TypeError("context.runtime['effective_parser'] must be a ConfigParser. Did create() run?")
-        return MastselModel(
-            mastsel_ini=_serialize_parser(parser),
-            ngs_metrics=self._get_ngs_ho_metric_interpolator(),
-            ngs_magnitude_zeropoint=setup.ngs_magnitude_zeropoint.astype(self.dtype),
-            non_psd_policy=self._non_psd_policy,
+            wavelength=_require_option_scalar(options, schema.KEY_OPTION_WAVELENGTH),
+            zenith_angle=_require_option_scalar(options, schema.KEY_OPTION_ZENITH_ANGLE),
+            diagnostics_level=DiagnosticsLevel(self.diagnostics_level),
+            atmosphere=atmosphere,
         )
 
     def _extract_psfs(self, context: SimulationContext) -> np.ndarray | None:
@@ -583,18 +414,8 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         self, level: str, simulation_payload: Mapping[str, Any]
     ) -> Mapping[str, Mapping[str, Any]]:
         """Declare Hybrid fields and the batch NGS-slot mask before allocation."""
-        psf_shape = None
-        if level == schema.DIAGNOSTICS_LEVEL_DEBUG:
-            path = self._get_required_payload_path(
-                simulation_payload, self.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH
-            )
-            dtype = real_dtype(simulation_payload.get(schema.KEY_SIMULATION_PRECISION, "float32"))
-            psf_shape = _get_cached_science_ho_psf_interpolator(path, dtype).psf_shape
-        model = (
-            LowOrderModel.E2E_CALIBRATED
-            if self.KEY_E2E_CONFIG_PATH in simulation_payload else LowOrderModel.MASTSEL
-        )
-        specs = diagnostic_fields(model, level, psf_shape=psf_shape)
+        configuration = self._load_model_configuration(simulation_payload)
+        specs = configuration.diagnostic_fields(level)
         if level == schema.DIAGNOSTICS_LEVEL_NONE:
             return specs
         specs["hybrid/ngs_used"] = {"dtype": "bool", "shape": ("num_ngs",)}
@@ -602,7 +423,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         collisions = sorted(set(specs) & set(extension))
         if collisions:
             raise ValueError(f"Hybrid diagnostic extension fields collide with upstream fields: {', '.join(collisions)}")
-        specs.update(extension)
+        specs.update(diagnostic_precision(extension, configuration.dtype))
         return specs
 
     def _extend_hybrid_diagnostic_field_specs(self, diagnostics_level: str) -> Mapping[str, Mapping[str, Any]]:
@@ -648,7 +469,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             return {}
         diagnostics_context = HybridDiagnosticsContext(
             result=_require_hybrid_result(context),
-            ngs_used=_require_hybrid_ngs_used(context),
+            ngs_used=_ngs_used_mask(context.options),
         )
         diagnostics = dict(self._build_hybrid_diagnostics(diagnostics_context))
         extension = dict(self._extend_hybrid_diagnostics(diagnostics_context))
@@ -685,118 +506,36 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         if upstream is None:
             raise ValueError("HybridSimulation requires diagnostics at the requested level.")
         used = np.asarray(diagnostics_context.ngs_used, dtype=bool)
-        diagnostics = diagnostic_values(upstream)
-        model = (
-            LowOrderModel.E2E_CALIBRATED
-            if self._e2e_config_path is not None else LowOrderModel.MASTSEL
-        )
-        psf_shape = diagnostics_context.result.psfs.shape[-2:]
-        specs = diagnostic_fields(model, self.diagnostics_level, psf_shape=psf_shape)
-        for name, spec in specs.items():
-            if "num_ngs" in spec["shape"]:
-                diagnostics[name] = _slot_aligned(diagnostics[name], used, spec["shape"])
+        diagnostics = diagnostic_values(upstream, fields=self._diagnostic_fields)
+        for name, value in diagnostics.items():
+            shape = self._diagnostic_fields[name]["shape"]
+            if "num_ngs" in shape:
+                diagnostics[name] = _slot_aligned(value, used, shape)
         diagnostics["hybrid/ngs_used"] = used
         return diagnostics
 
-    def _build_runtime_mastsel_parser(
-        self,
-        setup: HybridSetup,
-        options: Mapping[str, Any],
-    ) -> ConfigParser:
-        """Build AO-owned atmosphere overrides for the upstream MASTSEL INI."""
-        parser = deepcopy(self.base_config.parser)
-        self._update_atmosphere_in_ini(parser, options, setup)
-        return parser
+    def _resolve_atmosphere(
+        self, setup: HybridSetup, options: Mapping[str, Any]
+    ) -> AtmosphereConfig:
+        """Select the row profile and apply its optional Fried-parameter override.
 
-    def _update_atmosphere_in_ini(
-        self,
-        parser: ConfigParser,
-        options: Mapping[str, Any],
-        setup: HybridSetup,
-    ) -> None:
-        """Apply atmosphere/profile/r0 runtime updates for MASTSEL.
-
-        MASTSEL accepts either ``atmosphere.r0_Value`` or
-        ``atmosphere.Seeing``. If both are present, MASTSEL discards
-        ``r0_Value`` and uses ``Seeing``. Hybrid writes only ``r0_Value`` so
-        the AO Predict runtime ``r0`` reaches MASTSEL directly.
+        Return physical quantities in AO Core's atmosphere contract. Fields
+        omitted from a profile retain their values in the model configuration.
         """
-        if not parser.has_section("atmosphere"):
-            return
-        atmosphere = parser["atmosphere"]
         profile_id = int(np.asarray(options.get(schema.KEY_OPTION_ATM_PROFILE_ID, 0)).item())
         profile = atm.select_atm_profile(setup.atm_profiles, profile_id)
-        self._write_atmosphere_profile_fields(parser, profile)
-
-        r0 = _runtime_r0_m(setup, options)
-        atmosphere["r0_Value"] = f"{r0.to_value(u.m):.6g}"
-        if "Seeing" in atmosphere:
-            del atmosphere["Seeing"]
-
-    # Path and option helpers
-
-    def _resolve_required_file_path(self, simulation_cfg: Mapping[str, Any], key: str) -> Path:
-        """Resolve a required simulation file path through ``base_path``."""
-        raw_path = simulation_cfg.get(key)
-        if raw_path is None:
-            raise ValueError(f"HybridSimulation requires simulation['{key}'].")
-        if not isinstance(raw_path, str):
-            raise TypeError(f"simulation['{key}'] must be a string.")
-        path = Path(raw_path)
-        if not path.is_absolute():
-            base_path = simulation_cfg.get(schema.KEY_CFG_SIMULATION_BASE_PATH)
-            if base_path is not None:
-                if not isinstance(base_path, str):
-                    raise TypeError(f"simulation['{schema.KEY_CFG_SIMULATION_BASE_PATH}'] must be a string when provided.")
-                path = Path(base_path) / path
-        if not path.is_file():
-            raise FileNotFoundError(f"HybridSimulation file not found for simulation['{key}']: {path}")
-        return path.resolve()
-
-    def _get_required_payload_path(self, simulation_payload: Mapping[str, Any], key: str) -> Path:
-        """Read a required persisted file path from ``/simulation``."""
-        if key not in simulation_payload:
-            raise ValueError(f"HybridSimulation requires simulation['{key}'].")
-        raw_path = simulation_payload[key]
-        if not isinstance(raw_path, str):
-            raise TypeError(f"simulation['{key}'] must be a string for HybridSimulation.")
-        path = Path(raw_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"HybridSimulation persisted file path not found for simulation['{key}']: {path}")
-        return path.resolve()
-
-    def _active_ngs_from_options(self, options: Mapping[str, Any]) -> _ActiveNgs:
-        """Return active NGS coordinate and magnitude vectors from runtime options."""
-        for key in (schema.KEY_OPTION_NGS_R, schema.KEY_OPTION_NGS_THETA, schema.KEY_OPTION_NGS_MAGNITUDE):
-            if key not in options:
-                raise ValueError(f"HybridSimulation options require '{key}'.")
-        if schema.KEY_OPTION_NGS_USED not in options:
-            raise ValueError(
-                "Missing required runtime option 'ngs_used'. Call runner.prepare_options_payload(...) "
-                "or api.init_dataset(...) so core derives runtime fields first."
-            )
-        r = quantity_value(options[schema.KEY_OPTION_NGS_R], u.arcsec, label=schema.KEY_OPTION_NGS_R, dtype=float).reshape(-1)
-        theta = quantity_value(options[schema.KEY_OPTION_NGS_THETA], u.deg, label=schema.KEY_OPTION_NGS_THETA, dtype=float).reshape(-1)
-        magnitude = quantity_value(options[schema.KEY_OPTION_NGS_MAGNITUDE], u.mag, label=schema.KEY_OPTION_NGS_MAGNITUDE, dtype=float).reshape(-1)
-        used = np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1)
-        if r.shape != theta.shape or r.shape != magnitude.shape or r.shape != used.shape:
-            raise ValueError("HybridSimulation NGS option vectors and ngs_used must have identical shape.")
-        if not np.any(used):
-            raise ValueError("HybridSimulation requires at least one active NGS.")
-        active_r = r[used]
-        active_theta = theta[used]
-        active_magnitude = magnitude[used]
-        if not np.all(np.isfinite(active_r)) or not np.all(np.isfinite(active_theta)) or not np.all(np.isfinite(active_magnitude)):
-            raise ValueError("HybridSimulation active NGS options must be finite.")
-        active_r_quantity = active_r * u.arcsec
-        active_theta_quantity = active_theta * u.deg
-        x, y = polar_to_cartesian(active_r_quantity, active_theta_quantity)
-        return _ActiveNgs(
-            r=active_r_quantity,
-            theta=active_theta_quantity,
-            x=x,
-            y=y,
-            magnitude=active_magnitude * u.mag,
+        r0 = (
+            _require_option_scalar(options, schema.KEY_OPTION_R0)
+            if schema.KEY_OPTION_R0 in options else profile[atm.KEY_SETUP_ATM_PROFILE_R0]
+        )
+        return AtmosphereConfig(
+            reference_wavelength=setup.atm_wavelength,
+            fried_parameter=r0,
+            outer_scale=profile.get(atm.KEY_SETUP_ATM_PROFILE_L0),
+            layer_heights=profile.get(atm.KEY_SETUP_ATM_PROFILE_CN2_HEIGHTS),
+            layer_weights=profile.get(atm.KEY_SETUP_ATM_PROFILE_CN2_WEIGHTS),
+            wind_speeds=profile.get(atm.KEY_SETUP_ATM_PROFILE_WIND_SPEED),
+            wind_directions=profile.get(atm.KEY_SETUP_ATM_PROFILE_WIND_DIRECTION),
         )
 
 
@@ -809,52 +548,13 @@ def _require_hybrid_result(context: SimulationContext) -> HybridResult:
     return result
 
 
-def _require_hybrid_ngs_used(context: SimulationContext) -> np.ndarray:
-    value = context.runtime.get(HybridSimulation.KEY_RUNTIME_NGS_USED)
-    if value is None:
-        raise ValueError("Missing Hybrid NGS slot mapping. Did run(...) complete?")
-    return np.asarray(value, dtype=bool).reshape(-1)
-
-
-def _hybrid_payload_for_request_match(
-    expected: Mapping[str, object], stored: Mapping[str, object]
-) -> Mapping[str, object]:
-    """Compare fitted paths and diagnostic fields across HDF5 serialization.
-
-    Older datasets may carry extra interpolator build records. Diagnostic
-    specs read from HDF5 are nested and are flattened to the request's form.
-    """
-    fields = (
-        HybridSimulation.KEY_SCIENCE_HO_PSF_INTERPOLATOR_PATH,
-        HybridSimulation.KEY_NGS_HO_METRIC_INTERPOLATOR_PATH,
-    )
-    if not all(field in expected for field in fields):
-        return stored
-    retired = {
-        f"{field.removesuffix('_path')}_{suffix}"
-        for field in fields
-        for suffix in ("provenance", "builder")
-    }
-    payload = {name: value for name, value in stored.items() if name not in retired}
-    key = schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS
-    if key in payload:
-        payload[key] = _normalize_diagnostic_field_specs(payload[key])
-    return payload
-
-
-def _runtime_r0_m(setup: HybridSetup, options: Mapping[str, Any]) -> u.Quantity:
-    if schema.KEY_OPTION_R0 in options:
-        return _require_option_scalar(options, schema.KEY_OPTION_R0)
-    profile_id = int(np.asarray(options.get(schema.KEY_OPTION_ATM_PROFILE_ID, 0)).item())
-    profile = atm.select_atm_profile(setup.atm_profiles, profile_id)
-    return profile[atm.KEY_SETUP_ATM_PROFILE_R0].to(u.m)
-
-
 def _ngs_used_mask(options: Mapping[str, Any]) -> np.ndarray:
-    """Return the runtime NGS slot mask."""
+    """Return a read-only snapshot of the row mask for diagnostic alignment."""
     if schema.KEY_OPTION_NGS_USED not in options:
         raise ValueError("Hybrid diagnostics require runtime option 'ngs_used'.")
-    return np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1)
+    used = np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1).copy()
+    used.setflags(write=False)
+    return used
 
 
 def _slot_aligned(
@@ -871,23 +571,6 @@ def _slot_aligned(
     return output * active_values.unit
 
 
-def _configured_lo_model(parser: ConfigParser) -> LowOrderModel:
-    """Read the explicit Hybrid low-order model selection, defaulting to MASTSEL."""
-    return LowOrderModel(parser.get("hybrid", "LOModel", fallback=LowOrderModel.MASTSEL.value))
-
-
-def _validate_e2e_ngs_metrics(parser: ConfigParser, source: Path, ngs_path: Path) -> None:
-    """Require the batch and calibrated model to use the same NGS metrics."""
-    calibrated_path = resolve_ini_path(
-        parser.get("inputs", "NGSMetricsPath", fallback=""),
-        source=source,
-        label="inputs.NGSMetricsPath",
-        must_exist=True,
-    )
-    if calibrated_path != ngs_path:
-        raise ValueError("The batch NGS metrics must match inputs.NGSMetricsPath for E2E-Calibrated.")
-
-
 def _require_option_scalar(options: Mapping[str, Any], key: str) -> u.Quantity:
     if key not in options:
         raise ValueError(f"HybridSimulation options require '{key}'.")
@@ -901,60 +584,8 @@ def _require_option_scalar(options: Mapping[str, Any], key: str) -> u.Quantity:
     return value * unit
 
 
-def _normalize_non_psd_policy(value: Any) -> NonPsdPolicy:
-    try:
-        return NonPsdPolicy(str(value).strip().lower())
-    except ValueError as exc:
-        raise ValueError("non_psd_policy must be 'error' or 'clip'.") from exc
-
-
-def _non_psd_policy_from_payload(
-    simulation_payload: Mapping[str, Any],
-) -> NonPsdPolicy:
-    return _normalize_non_psd_policy(
-        simulation_payload.get(
-            HybridSimulation.KEY_NON_PSD_POLICY,
-            NonPsdPolicy.ERROR.value,
-        )
-    )
-
-
-def _interpolator_file_cache_key(path: Path, dtype: np.dtype) -> _InterpolatorFileCacheKey:
-    resolved_path = Path(path).expanduser().resolve()
-    stat = resolved_path.stat()
-    return _InterpolatorFileCacheKey(
-        path=str(resolved_path),
-        size_bytes=int(stat.st_size),
-        modified_ns=int(stat.st_mtime_ns),
-        dtype=np.dtype(dtype).name,
-    )
-
-
-def _get_cached_science_ho_psf_interpolator(
-    path: Path, dtype: np.dtype
-) -> PsfInterpolator:
-    key = _interpolator_file_cache_key(path, dtype)
-    interpolator = _SCIENCE_HO_PSF_INTERPOLATOR_CACHE.get(key)
-    if interpolator is None:
-        interpolator = load_psf_interpolator(path, dtype=dtype)
-        _SCIENCE_HO_PSF_INTERPOLATOR_CACHE[key] = interpolator
-    return interpolator
-
-
-def _get_cached_ngs_ho_metric_interpolator(
-    path: Path, dtype: np.dtype
-) -> PsfMetricInterpolator:
-    key = _interpolator_file_cache_key(path, dtype)
-    interpolator = _NGS_HO_METRIC_INTERPOLATOR_CACHE.get(key)
-    if interpolator is None:
-        interpolator = load_psf_metric_interpolator(path, dtype=dtype)
-        _NGS_HO_METRIC_INTERPOLATOR_CACHE[key] = interpolator
-    return interpolator
-
-
 __all__ = [
     "HybridDiagnosticsContext",
-    "HybridResolvedInputs",
     "HybridSetup",
     "HybridSimulation",
     "polar_to_cartesian",

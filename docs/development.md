@@ -28,8 +28,11 @@ build must include `ao_core.io`, `ao_core.photometry`, and `ao_core.stats`.
 Bootstrap checks the photometry and statistics imports after installing
 the dependencies.
 
-Set `AO_PREDICT_HYBRID_SOURCE` when Hybrid AO PSF is unavailable from the
-configured package index.
+AO Predict requires Hybrid AO PSF 0.2.0 or later for model selection,
+prediction-input checksums and diagnostic field declarations. Set
+`AO_PREDICT_HYBRID_SOURCE=../hybrid-ao-psf` to bootstrap against a compatible
+local checkout. After changing the sibling package version, refresh its editable
+installation in the AO Predict environment.
 
 The script will:
 - create `.conda` if missing

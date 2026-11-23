@@ -9,6 +9,7 @@ from typing import Mapping
 import numpy as np
 from numpy.typing import DTypeLike
 from astropy import units as u
+from ao_core.io import schema as result_schema
 
 from ..persistence import SimulationStore
 from .config import (
@@ -43,7 +44,8 @@ class SimulationConfig:
     """Typed simulation configuration for code-driven initialization.
 
     Attributes:
-        name: Simulation class identifier (short name or canonical class path).
+        name: Short name or canonical class path. Classes that implement a
+            selector accept a bracketed suffix, such as ``hybrid[mastsel]``.
         base_path: Optional base directory used by simulations to resolve
             relative paths in ``specific_fields``.
         specific_fields: Additional simulation-specific passthrough fields.
@@ -449,17 +451,17 @@ def validate_dataset_matches_request(dataset_path: str | Path, request: InitData
         DatasetConfigMismatchError: If prepared request payloads differ from
             persisted dataset payloads.
     """
-    from .hybrid import _hybrid_payload_for_request_match
-
     store = SimulationStore(dataset_path)
     store.validate_schema()
     saved_setup = store.read_setup()
     setup_cfg = normalize_setup_config(request.setup)
     setup_cfg.setdefault(schema.KEY_SETUP_EE_CENTER, saved_setup[schema.KEY_SETUP_EE_CENTER])
     expected = _prepare_dataset_payloads(request, setup_cfg)
-    stored_simulation = _hybrid_payload_for_request_match(
-        expected.simulation, store.read_simulation()
-    )
+    stored_simulation = store.read_simulation()
+    key = schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS
+    for simulation in (expected.simulation, stored_simulation):
+        if key in simulation:
+            simulation[key] = result_schema.diagnostic_field_specs(simulation)
     mismatches = (
         _payload_mismatches(expected.simulation, stored_simulation, prefix="/simulation")
         + _payload_mismatches(expected.setup, saved_setup, prefix="/setup")
