@@ -322,9 +322,13 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
         inputs or all slots are unused. A complete set of
         vectors requires a matching ``ngs_used`` mask and finite active values.
         """
+        return {"active_ngs": self._select_active_ngs(options)}
+
+    @staticmethod
+    def _select_active_ngs(options: Mapping[str, Any]) -> ActiveNgs:
+        """Select and validate guide stars in active-slot order."""
         if not all(key in options for key in schema.OPTION_KEYS_NGS):
-            empty = ActiveNgs(r=[] * u.arcsec, theta=[] * u.deg, magnitude=[] * u.mag)
-            return {"active_ngs": empty}
+            return ActiveNgs(r=[] * u.arcsec, theta=[] * u.deg, magnitude=[] * u.mag)
         if schema.KEY_OPTION_NGS_USED not in options:
             raise ValueError("NGS option vectors require the runtime ngs_used mask.")
         used = np.asarray(options[schema.KEY_OPTION_NGS_USED], dtype=bool).reshape(-1)
@@ -338,12 +342,11 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
                 raise ValueError(f"Active {key} values must be finite.")
             return active * unit
 
-        active_ngs = ActiveNgs(
+        return ActiveNgs(
             r=select(schema.KEY_OPTION_NGS_R, u.arcsec),
             theta=select(schema.KEY_OPTION_NGS_THETA, u.deg),
             magnitude=select(schema.KEY_OPTION_NGS_MAGNITUDE, u.mag),
         )
-        return {"active_ngs": active_ngs}
 
     # INI field helpers
 

@@ -126,13 +126,12 @@ dimensionless scientific values use `1`.
 `photon / (m2 s)`. The magnitude conversion produces flux in the same unit;
 the nominal LO-WFS subaperture area `(telescope_diameter / n_channels)^2`
 converts it to an effective photon rate. Dividing by LO frame rate gives
-photons per frame for TIPTOP. AO Predict passes active magnitudes and its
-setup zeropoint to MASTSEL, which resolves the WFS-effective `photon / s`
-rate and records it in the Hybrid result. HO PSF-Driven owns its effective
-zeropoint in its INI. AO Predict uses that value for converting default
-photon counts into magnitudes and sends the magnitudes to the model. Direct
-Hybrid requests may instead supply the effective rate. The TIPTOP adapter
-converts magnitudes in AO Predict.
+photons per frame for TIPTOP. AO Predict uses the setup zeropoint to
+convert default photon counts to magnitudes for MASTSEL and E2E-Calibrated.
+For HO PSF-Driven it uses the model's configured zeropoint for that conversion.
+Hybrid receives active magnitudes and applies its model photometry at prediction.
+Direct Hybrid callers may also supply effective photon rates to MASTSEL.
+The TIPTOP adapter converts magnitudes in AO Predict.
 Instrument-specific magnitude standards and calibration values are supplied
 by the simulation implementation and its setup.
 
@@ -424,9 +423,10 @@ the analysis API without access to their model inputs.
 
 Keep preparation, validation, and binding clearly separated:
 
-- `prepare_*`: build or complete persisted payloads
+- `prepare_*_payload()` builds or completes persisted payloads.
 - core validation modules: enforce AO Predict's requirements for persisted payloads
 - `load_*`: deserialize and bind typed state
+- `prepare_runtime_options()` prepares shared runtime state from resolved row options.
 
 Core-owned fields and behaviors should be validated and computed in core
 modules. Subclass hooks should handle only simulation-specific behavior.
@@ -445,9 +445,11 @@ follows that lifecycle.
 `HybridSimulation` is AO Predict's public Hybrid dataset adapter and defines
 its persisted dataset identity. Its responsibilities include
 setup/options resolution, photometry, calculation of AO statistics and batch
-diagnostic field allocation. The protected `_build_request(context)` hook returns a
-`HybridRequest` for one row. `run()` passes it to the model bound at load time. The model holds the
-science HO provider across rows and evaluates it during prediction. For MASTSEL,
+diagnostic field allocation. `prepare_runtime_options()` translates indexed
+option rows into Hybrid observation inputs. The bound model constructs the
+`HybridRequest` objects in a single call. `run()` looks up the prepared request
+by row index. The model holds the science HO provider across rows and evaluates
+it during prediction. For MASTSEL,
 AO Predict resolves the atmospheric profile and effective Fried parameter for
 each row. Hybrid receives these quantities and the observation geometry and
 constructs the native configuration from its parsed base INI.

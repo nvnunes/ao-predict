@@ -419,7 +419,8 @@ Execution controls:
 - `num_workers > 1` uses joblib/loky worker processes.
 - `chunk_multiple` controls how many simulations are assigned to each worker chunk.
 - Worker processes return completed in-memory results; HDF5 writes remain owned by the parent process.
-- Simulation implementations may override `Simulation.warmup_worker()` to prepare process-local worker state before a chunk runs.
+- Each worker loads its simulation and setup on its first chunk of an execution pass, then reuses the simulation across that pass's chunks.
+- Simulation implementations may override `Simulation.warmup_worker()` to prepare worker-local state after loading.
 
 ### `resume_simulations(dataset_path: str | Path, *, expected_request: InitDatasetRequest | None = None, verbose: bool = False, num_workers: int = 1, chunk_multiple: int = 10) -> RunSummary`
 

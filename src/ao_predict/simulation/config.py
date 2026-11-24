@@ -555,6 +555,20 @@ def _validate_completed_options_payload(
         options_payload,
         expected_num_sci=get_num_sci(setup_payload),
     )
+    wavelengths = quantity_value(
+        options_payload[schema.KEY_OPTION_WAVELENGTH],
+        u.um,
+        label="options['wavelength']",
+    )
+    if np.any(wavelengths <= 0.0):
+        raise ValueError("options['wavelength'] must be positive.")
+    zenith_angles = quantity_value(
+        options_payload[schema.KEY_OPTION_ZENITH_ANGLE],
+        u.deg,
+        label="options['zenith_angle']",
+    )
+    if np.any((zenith_angles < 0.0) | (zenith_angles >= 90.0)):
+        raise ValueError("options['zenith_angle'] must be in [0, 90) deg.")
     validate_atm_profile_ids(setup_payload, options_payload)
 
 

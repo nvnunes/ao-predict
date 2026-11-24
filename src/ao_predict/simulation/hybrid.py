@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,7 +27,7 @@ from .._units import quantity_value
 from . import atm, schema
 from .base import BaseSimulationSetup, PsfParameters, _normalize_diagnostic_field_specs
 from .config import _split_simulation_name
-from .coordinates import polar_to_cartesian
+from .coordinates import polar_to_cartesian, resolve_science_coordinates
 from .interfaces import SimulationContext, SimulationSetup
 from .tiptop_config_backed import TiptopConfigBackedSimulation
 
@@ -89,6 +89,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         """Initialize unbound Hybrid simulation state."""
         super().__init__()
         self._model: BaseModel | None = None
+        self._prepared_requests: dict[int, HybridRequest] | None = None
         self._diagnostic_fields = {}
 
     @property
@@ -125,7 +126,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         return payload
 
     def validate_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
-        """Validate the dataset and ask Hybrid to check its prediction inputs."""
+        """Validate the dataset and compare the configured input file checksums."""
         super().validate_simulation_payload(simulation_payload)
         configuration = self._load_model_configuration(simulation_payload)
         expected = simulation_payload.get(self.KEY_PREDICTION_INPUTS_CHECKSUM)
@@ -133,10 +134,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             raise ValueError("Missing Hybrid prediction_inputs_checksum in the simulation payload.")
         if configuration.prediction_inputs_checksum() != expected:
             raise ValueError("Hybrid prediction inputs have changed since dataset preparation.")
-        configuration.validate_prediction_inputs()
 
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
-        """Construct the Hybrid model and retain it after the parent settings load."""
+        """Load and validate the prediction libraries and bind the configured model."""
         configuration = self._load_model_configuration(simulation_payload)
         model = load_model(configuration)
         model = self._customize_model(model, simulation_payload)
@@ -146,6 +146,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         fields = _normalize_diagnostic_field_specs(simulation_payload.get(schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS, {}))
         super().load_simulation_payload({**simulation_payload, schema.KEY_SIMULATION_PRECISION: configuration.dtype.name})
         self._model = model
+        self._prepared_requests = None
         self._diagnostic_fields = fields
 
     def _load_model_configuration(self, payload: Mapping[str, Any]) -> HybridConfiguration:
@@ -231,10 +232,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             ValueError: If required setup fields are missing or invalid.
         """
         self._setup = self._parse_setup_payload(setup_payload)
-
-    def _setup_zeropoint(self, setup: HybridSetup, dtype: np.dtype) -> u.Quantity:
-        """Supply the setup's zero-magnitude photon flux at the simulation precision."""
-        return setup.ngs_magnitude_zeropoint.astype(dtype)
+        self._prepared_requests = None
 
     # Options payload lifecycle
 
@@ -244,16 +242,85 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         setup_payload: Mapping[str, Any],
         base_options_payload: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        """Apply INI defaults after checking explicit atmosphere options against the bound model."""
+        """Apply INI defaults and check the atmosphere and active NGS requirements."""
         for key in (schema.KEY_OPTION_R0, schema.KEY_OPTION_SEEING, schema.KEY_OPTION_ATM_PROFILE_ID):
             if key in base_options_payload:
                 self._check_atmosphere_override(f"options.{key}")
         fixed_zeropoint = self._bound_model.fixed_ngs_magnitude_zeropoint
         if fixed_zeropoint is not None:
             setup_payload = {**setup_payload, self.KEY_SETUP_NGS_MAGNITUDE_ZEROPOINT: fixed_zeropoint}
-        return super().prepare_options_payload(num_sims, setup_payload, base_options_payload)
+        options_payload = super().prepare_options_payload(num_sims, setup_payload, base_options_payload)
+        magnitudes = options_payload.get(schema.KEY_OPTION_NGS_MAGNITUDE)
+        if (
+            magnitudes is not None
+            and magnitudes.ndim == 2
+            and not np.isfinite(magnitudes).any(axis=1).all()
+        ):
+            raise ValueError("HybridSimulation requires at least one active NGS per row.")
+        return options_payload
 
     # Runtime lifecycle
+
+    def prepare_runtime_options(self, work_items: Sequence[tuple[int, Mapping[str, Any]]]) -> None:
+        """Prepare and store Hybrid requests by dataset row index.
+
+        Args:
+            work_items: Dataset indices and resolved option mappings.
+
+        Raises:
+            TypeError: If an option has an invalid type.
+            ValueError: If any row has missing or invalid options.
+        """
+        self._prepared_requests = None
+
+        setup = self.setup
+        model = self._bound_model
+        dtype = self.dtype
+
+        row_indices = []
+        science_positions = []
+        ngs_positions = []
+        ngs_magnitudes = []
+        wavelengths = []
+        zenith_angles = []
+        atmospheres = []
+        diagnostics_level = DiagnosticsLevel(self.diagnostics_level)
+
+        base_science_positions = np.column_stack(polar_to_cartesian(setup.sci_r, setup.sci_theta))
+
+        for index, options in work_items:
+            row_indices.append(index)
+
+            active_ngs = self._select_active_ngs(options)
+            if active_ngs.r.size == 0:
+                raise ValueError("HybridSimulation requires at least one active NGS.")
+
+            ngs_x, ngs_y = polar_to_cartesian(active_ngs.r, active_ngs.theta)
+            ngs_positions.append(np.column_stack((ngs_x, ngs_y)))
+            ngs_magnitudes.append(active_ngs.magnitude)
+
+            if any(key in options for key in schema.OPTION_KEYS_SCI_OFFSETS):
+                science_coordinates = resolve_science_coordinates(setup, options)
+                science_positions.append(np.column_stack(polar_to_cartesian(science_coordinates.r, science_coordinates.theta)))
+            else:
+                science_positions.append(base_science_positions)
+
+            wavelengths.append(_require_option_scalar(options, schema.KEY_OPTION_WAVELENGTH))
+            zenith_angles.append(_require_option_scalar(options, schema.KEY_OPTION_ZENITH_ANGLE))
+            atmospheres.append(self._resolve_atmosphere(setup, options) if model.accepts_observation_atmosphere else None)
+
+        requests = model.prepare_requests(
+            science_positions=science_positions,
+            ngs_positions=ngs_positions,
+            ngs_magnitude=ngs_magnitudes,
+            wavelength=wavelengths,
+            zenith_angle=zenith_angles,
+            atmosphere=atmospheres,
+            diagnostics_level=diagnostics_level,
+            dtype=dtype,
+        )
+
+        self._prepared_requests = dict(zip(row_indices, requests, strict=True))
 
     def _create_runtime_context(self, index: int, options: dict[str, Any], setup: SimulationSetup) -> dict[str, Any]:
         """Create runtime scratch state for one Hybrid simulation.
@@ -284,56 +351,25 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         return runtime
 
     def run(self, context: SimulationContext) -> None:
-        """Execute one AO option row through Hybrid AO PSF exactly once.
+        """Execute one prepared AO option row through Hybrid AO PSF.
+
+        Call ``prepare_runtime_options()`` before running the row.
 
         Args:
             context: Simulation context produced by ``create()``.
 
         Raises:
-            TypeError: If ``context.setup`` has the wrong concrete type.
-            ValueError: If resolved request values or upstream results are
-                invalid.
-            RuntimeError: If Hybrid prediction fails.
+            KeyError: If the row has no prepared request.
+            ValueError: If the request or prediction inputs are invalid.
+            RuntimeError: If preparation has not completed or Hybrid prediction fails.
         """
-        request = self._build_request(context)
-        if len(request.ngs_positions) != context.runtime["active_ngs"].r.size:
-            raise ValueError("The Hybrid request must include each active NGS.")
+        if self._prepared_requests is None:
+            raise RuntimeError("Call prepare_runtime_options() before run().")
+        if context.index not in self._prepared_requests:
+            raise KeyError(f"No Hybrid request was prepared for row {context.index}.")
+
+        request = self._prepared_requests[context.index]
         context.runtime[self.KEY_RUNTIME_RESULT] = simulate(request, lo_model=context.runtime["model"])
-
-    def _build_request(self, context: SimulationContext) -> HybridRequest:
-        """Build the observation for one row using its resolved science positions and active NGSs.
-
-        Instrument adapters may adjust observation values. The returned request
-        must preserve the active stars and their row order.
-
-        Args:
-            context: Row context produced by ``create()``.
-
-        Returns:
-            Request for the Hybrid model bound to this row.
-        """
-        setup = self._resolved_science_setup(context)
-        if not isinstance(setup, HybridSetup):
-            raise TypeError("context.setup must be HybridSetup.")
-        options = context.options
-        active_ngs = context.runtime["active_ngs"]
-        ngs_x, ngs_y = polar_to_cartesian(active_ngs.r, active_ngs.theta)
-        model = context.runtime["model"]
-        atmosphere = self._resolve_atmosphere(setup, options) if model.accepts_observation_atmosphere else None
-        science_x, science_y = polar_to_cartesian(setup.sci_r, setup.sci_theta)
-        return HybridRequest(
-            dtype=self.dtype,
-            science_positions=np.column_stack((science_x, science_y)),
-            ngs_positions=np.column_stack((ngs_x, ngs_y)),
-            ngs_magnitude=active_ngs.magnitude,
-            ngs_magnitude_zeropoint=(
-                self._setup_zeropoint(setup, self.dtype) if model.fixed_ngs_magnitude_zeropoint is None else None
-            ),
-            wavelength=_require_option_scalar(options, schema.KEY_OPTION_WAVELENGTH),
-            zenith_angle=_require_option_scalar(options, schema.KEY_OPTION_ZENITH_ANGLE),
-            diagnostics_level=DiagnosticsLevel(self.diagnostics_level),
-            atmosphere=atmosphere,
-        )
 
     def _extract_psfs(self, context: SimulationContext) -> np.ndarray | None:
         """Extract the Hybrid PSF cube from runtime state.

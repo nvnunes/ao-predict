@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, ClassVar, Mapping
+from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
 from astropy import units as u
@@ -142,8 +142,9 @@ class Simulation(ABC):
     preparing or validating another candidate dataset.
 
     During execution the runner validates the stored simulation and setup,
-    calls their load hooks, then calls ``create``, ``run``, ``finalize`` and
-    ``build_extra_stats`` for each row. Load hooks bind reusable engine state.
+    then calls their load hooks to bind reusable engine state. The runner
+    resolves row options and calls ``prepare_runtime_options`` before it calls
+    ``create``, ``run``, ``finalize`` and ``build_extra_stats`` for each row.
     Row-specific inputs and intermediate results belong to the row context.
 
     Classes that interpret a bracketed selector in ``simulation.name`` must
@@ -310,6 +311,19 @@ class Simulation(ABC):
             Complete per-simulation options payload.
         """
 
+    def prepare_runtime_options(self, work_items: Sequence[tuple[int, Mapping[str, Any]]]) -> None:
+        """Prepare shared runtime state before creating the selected simulations.
+
+        The runner calls this optional hook after setup is loaded and row
+        options are resolved. Serial execution calls it once per pass.
+        Parallel execution calls it on the worker before each assigned chunk.
+
+        Args:
+            work_items: Dataset indices paired with read-only, resolved row
+                options in execution order.
+        """
+        return None
+
     @abstractmethod
     def create(self, index: int, options: Mapping[str, Any]) -> SimulationContext:
         """Create execution context for one simulation.
@@ -396,13 +410,12 @@ class Simulation(ABC):
         return {}
 
     def warmup_worker(self) -> None:
-        """Prepare one worker process before executing a chunk of simulations.
+        """Prepare the bound simulation before a worker executes its first chunk.
 
-        This optional hook is called after persisted simulation and setup
-        payloads have been loaded in a worker process and before that worker
-        executes its assigned simulation indexes. Implementations may populate
-        process-local module caches or instance-local runtime state. The hook
-        must be idempotent because runners may call it more than once in a
-        reused worker process. The default implementation is a no-op.
+        The runner loads the simulation and setup payloads before calling this
+        optional hook. After successful warmup, the worker reuses that instance
+        across chunks in the same execution pass. A later pass can reuse the
+        process and call this hook on a fresh simulation. Implementations may
+        populate process-local caches or instance state. The default is a no-op.
         """
         return None

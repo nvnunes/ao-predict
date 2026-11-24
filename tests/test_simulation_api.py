@@ -103,6 +103,28 @@ class WrongShapeSampler(Sampler):
         return {request.owner_field: np.ones((request.count,)) * u.arcsec}
 
 
+@pytest.mark.parametrize("invalid_angle", [-1.0, 90.0])
+def test_init_dataset_rejects_out_of_range_zenith_angle(tmp_path: Path, invalid_angle: float) -> None:
+    base = _base_request(tmp_path)
+    options = {**base.options.option_arrays, "zenith_angle": [20.0, invalid_angle, 30.0] * u.deg}
+    request = replace(base, options=OptionsConfig(option_arrays=options))
+
+    with pytest.raises(ValueError, match=r"zenith_angle.*must be in \[0, 90\) deg"):
+        sim_api.init_dataset(request)
+    assert not base.dataset_path.exists()
+
+
+@pytest.mark.parametrize("invalid_wavelength", [0.0, -1.0])
+def test_init_dataset_rejects_nonpositive_wavelength(tmp_path: Path, invalid_wavelength: float) -> None:
+    base = _base_request(tmp_path)
+    options = {**base.options.option_arrays, "wavelength": [1.65, invalid_wavelength, 1.65] * u.um}
+    request = replace(base, options=OptionsConfig(option_arrays=options))
+
+    with pytest.raises(ValueError, match="wavelength.*must be positive"):
+        sim_api.init_dataset(request)
+    assert not base.dataset_path.exists()
+
+
 def test_generate_options_uses_stable_owner_streams_and_persisted_options(tmp_path: Path) -> None:
     base = _base_request(tmp_path)
     config = _uniform_generation()

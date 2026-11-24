@@ -25,15 +25,18 @@ Preparation also records `/simulation/prediction_inputs_checksum`. Execution
 checks the saved adapter version and compares the current inputs with that
 checksum before running a pending or failed row.
 Loading calls `load_model_configuration(lo_model, ini)` with the embedded INI
-and optional precision, then constructs one model with `load_model()`. Relative fitted inputs resolve against the original INI
-directory even when the INI itself has been removed.
+and optional precision. `load_model()` validates the PSF libraries as it opens
+them and constructs the model. Relative fitted inputs resolve against the original
+INI directory even when the INI itself has been removed.
 
 An instrument adapter can override `_customize_model(model, simulation_payload)`
 to wrap the model’s science source or attach a `HybridCtotCorrection`. Return
-the configured model. MASTSEL observations carry the setup's effective
-zeropoint. HO PSF-Driven provides the fixed zeropoint used for both default
-magnitude conversion and prediction. Rows in a bound setup reuse the model. Override `_build_request(context)` to adjust
-per-row observation values while preserving the active stars and their order.
+the configured model. MASTSEL uses its INI zeropoint for prediction and
+the setup zeropoint for generating default magnitudes. HO PSF-Driven uses
+its configured zeropoint for both. Rows in a bound setup reuse the model.
+The adapter resolves each row's observation inputs and asks the model to build
+the requests together. An invalid row stops batch preparation. Each row runs
+with the request the model returned for it.
 
 Hybrid accepts `name`, `base_path`, `config_path`, `precision` and
 `diagnostics_level` in the simulation request. An instrument adapter consumes

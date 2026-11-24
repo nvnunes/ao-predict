@@ -16,6 +16,7 @@ from ao_predict.simulation import (
     SimulationResult,
     SimulationSetup,
     SimulationState,
+    runner,
     schema,
 )
 from ao_predict.simulation.runner import _populate_result_stats
@@ -1010,6 +1011,29 @@ def _load_bound_mock_simulation(store: SimulationStore, simulation_cls: type[Moc
     return simulation
 
 
+def test_runner_serial_prepares_selected_options_before_creating_rows(tmp_path, monkeypatch):
+    store = SimulationStore(tmp_path / "serial_preparation.h5")
+    options = {**_options(), schema.KEY_OPTION_ZENITH_ANGLE: [10, 20, 30] * u.deg}
+    store.create(_mock_simulation(), _setup(), options, save_psfs=False)
+    simulation = _load_bound_mock_simulation(store)
+    events = []
+    create = simulation.create
+
+    def prepare_runtime_options(work_items):
+        assert all(schema.KEY_OPTION_NGS_USED in row for _, row in work_items)
+        rows = tuple((index, row[schema.KEY_OPTION_ZENITH_ANGLE].to_value(u.deg)) for index, row in work_items)
+        events.append(("prepare", rows))
+
+    def create_row(index, options):
+        events.append(("create", index))
+        return create(index, options)
+
+    monkeypatch.setattr(simulation, "prepare_runtime_options", prepare_runtime_options)
+    monkeypatch.setattr(simulation, "create", create_row)
+    assert run_pending_simulations(store, simulation, indexes=[0, 2]) == RunSummary(2, 2, 0)
+    assert events == [("prepare", ((0, 10), (2, 30))), ("create", 0), ("create", 2)]
+
+
 @pytest.mark.parametrize("legacy_zeropoint", [False, True])
 def test_runner_parallel_matches_serial_outputs(tmp_path, legacy_zeropoint):
     serial_path = tmp_path / "serial_data.h5"
@@ -1080,6 +1104,46 @@ def test_runner_parallel_calls_worker_warmup(tmp_path):
     )
 
     assert summary == RunSummary(attempted=3, succeeded=3, failed=0)
+
+
+def test_runner_reuses_worker_simulation_within_each_parallel_run(tmp_path, monkeypatch):
+    warmed_radii = []
+    prepared_angles = []
+    warmup = WarmupMockSimulation.warmup_worker
+
+    def record_warmup(simulation):
+        warmup(simulation)
+        warmed_radii.append(simulation.setup.sci_r[1].to_value(u.arcsec))
+
+    def record_preparation(simulation, work_items):
+        radius = simulation.setup.sci_r[1].to_value(u.arcsec)
+        angles = tuple(row[schema.KEY_OPTION_ZENITH_ANGLE].to_value(u.deg) for _, row in work_items)
+        prepared_angles.append((radius, angles))
+
+    def run_chunks_in_one_worker(jobs):
+        return [function(*args, **kwargs) for function, args, kwargs in jobs]
+
+    monkeypatch.setattr(WarmupMockSimulation, "warmup_worker", record_warmup)
+    monkeypatch.setattr(WarmupMockSimulation, "prepare_runtime_options", record_preparation)
+    monkeypatch.setattr(runner, "_worker_simulation", None)
+    monkeypatch.setattr(runner, "Parallel", lambda **kwargs: run_chunks_in_one_worker)
+
+    for radius in (10, 15):
+        store = SimulationStore(tmp_path / f"parallel_{radius}.h5")
+        setup = {**_setup(), "sci_r": [0, radius, 2 * radius] * u.arcsec}
+        options = {**_options(), schema.KEY_OPTION_ZENITH_ANGLE: [10, 20, 30] * u.deg}
+        store.create(_mock_simulation(WarmupMockSimulation), setup, options, save_psfs=False)
+
+        summary = run_pending_simulations(
+            store, MockSimulation(), num_workers=2, chunk_multiple=1,
+        )
+
+        assert summary == RunSummary(attempted=3, succeeded=3, failed=0)
+
+    assert warmed_radii == [10, 15]
+    assert prepared_angles == [
+        (radius, (angle,)) for radius in (10, 15) for angle in (10, 20, 30)
+    ]
 
 
 def test_runner_parallel_marks_chunk_failed_when_worker_warmup_fails(tmp_path):

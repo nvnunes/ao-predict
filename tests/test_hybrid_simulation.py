@@ -52,6 +52,7 @@ from ao_predict.simulation.runner import (
 def _ini_text() -> str:
     return (
         "[hybrid]\nscience_psf_file=science.pkl\nngs_metric_file=ngs.pkl\n"
+        "ngs_magnitude_zeropoint=3.0e10\n"
         "[telescope]\nZenithAngle=20\nTelescopeDiameter=8.0\n"
         "[atmosphere]\nWavelength=500e-9\nr0_Value=0.16\nSeeing=0.6\nL0=25.0\n"
         "Cn2Heights=[0,5000]\nCn2Weights=[0.6,0.4]\nWindSpeed=[5,10]\nWindDirection=[0,90]\n"
@@ -369,6 +370,63 @@ def test_hybrid_load_simulation_payload_binds_model_before_setup(tmp_path: Path)
     assert set(sim._model.ngs_metrics.metric_names) == {"ee", "fwhm", "sr"}
 
 
+def test_hybrid_prepares_requests_once_and_reuses_them_by_row(tmp_path, monkeypatch):
+    simulation = HybridSimulation()
+    simulation.load_simulation_payload(_simulation_payload(tmp_path))
+    simulation.load_setup_payload(_setup_payload())
+    options = [(7, _options()), (3, {**_options(), "zenith_angle": 30 * u.deg})]
+    built = []
+    prepare = hybrid_ao_psf.MastselModel.prepare_requests
+
+    def record_preparation(model, **observation_options):
+        requests = prepare(model, **observation_options)
+        built.append(requests)
+        return requests
+
+    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "prepare_requests", record_preparation)
+    engine = Mock()
+    monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", engine)
+
+    simulation.prepare_runtime_options(options)
+    assert len(built) == 1
+    assert [request.zenith_angle.to_value(u.deg) for request in built[0]] == [20, 30]
+
+    for index, row in reversed(options):
+        simulation.run(simulation.create(index, row))
+
+    assert engine.call_args_list[0].args[0] is built[0][1]
+    assert engine.call_args_list[1].args[0] is built[0][0]
+    assert len(built) == 1
+
+
+def test_hybrid_request_preparation_rejects_invalid_batch(tmp_path):
+    simulation = HybridSimulation()
+    simulation.load_simulation_payload(_simulation_payload(tmp_path))
+    simulation.load_setup_payload(_setup_payload())
+    valid = _options()
+    invalid = {**valid, "zenith_angle": 91 * u.deg}
+
+    simulation.prepare_runtime_options([(4, valid)])
+    with pytest.raises(ValueError, match="zenith_angle"):
+        simulation.prepare_runtime_options([(3, valid), (4, invalid)])
+
+    assert simulation._prepared_requests is None
+
+
+def test_hybrid_run_requires_a_prepared_request_for_the_row(tmp_path):
+    simulation = HybridSimulation()
+    simulation.load_simulation_payload(_simulation_payload(tmp_path))
+    simulation.load_setup_payload(_setup_payload())
+    context = simulation.create(4, _options())
+
+    with pytest.raises(RuntimeError, match="prepare_runtime_options"):
+        simulation.run(context)
+
+    simulation.prepare_runtime_options([])
+    with pytest.raises(KeyError, match="row 4"):
+        simulation.run(context)
+
+
 def test_hybrid_binds_interpolators_at_dataset_precision(tmp_path: Path) -> None:
     payload = _simulation_payload(tmp_path)
     first = HybridSimulation()
@@ -462,11 +520,12 @@ def test_hybrid_provider_uses_file_pixel_scale_and_passes_magnitude(tmp_path: Pa
     payload = {**_simulation_payload(tmp_path), "precision": "float64"}
     sim.load_simulation_payload(payload)
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
-    request = sim._build_request(context)
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
+    request = sim._prepared_requests[0]
     assert request.ngs_flux is None
     np.testing.assert_array_equal(request.ngs_magnitude.to_value(u.mag), [14.0])
-    assert request.ngs_magnitude_zeropoint == _setup_payload()["ngs_magnitude_zeropoint"]
     result = context.runtime["model"].science_psfs.evaluate(
         zenith_angle=request.zenith_angle,
         wavelength=request.wavelength,
@@ -511,7 +570,8 @@ def test_hybrid_create_applies_science_offsets_to_runtime_setup(tmp_path: Path) 
         context.resolved_sci_theta.to_value(u.deg),
         np.mod(np.rad2deg(np.arctan2([0.5, 0.5], [0.25, 0.75])), 360.0),
     )
-    request = sim._build_request(context)
+    sim.prepare_runtime_options([(0, options)])
+    request = sim._prepared_requests[0]
     np.testing.assert_allclose(
         request.science_positions.to_value(u.arcsec), [[0.25, 0.5], [0.75, 0.5]]
     )
@@ -571,6 +631,25 @@ def test_init_checks_explicit_atmosphere_before_applying_ini_defaults(tmp_path, 
             assert u.isclose(row["r0"], 0.16 * u.m)
 
 
+def test_init_dataset_rejects_hybrid_row_without_active_ngs(tmp_path: Path) -> None:
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    path = tmp_path / "empty-ngs-row.h5"
+    request = InitDatasetRequest(
+        dataset_path=path,
+        simulation={"name": "hybrid", "config_path": str(ini)},
+        setup=_setup_payload(),
+        options=OptionsConfig({
+            "ngs_r": [[1.0, np.nan], [np.nan, np.nan]] * u.arcsec,
+            "ngs_theta": [[0.0, np.nan], [np.nan, np.nan]] * u.deg,
+            "ngs_magnitude": [[15.0, np.nan], [np.nan, np.nan]] * u.mag,
+        }),
+    )
+
+    with pytest.raises(ValueError, match="at least one active NGS per row"):
+        ao_predict.init_dataset(request)
+    assert not path.exists()
+
+
 @pytest.mark.parametrize("as_table", [False, True])
 def test_dataset_rows_resolve_atmosphere_before_building_mastsel_request(tmp_path, as_table):
     ini, _, _ = _write_hybrid_inputs(tmp_path)
@@ -597,10 +676,11 @@ def test_dataset_rows_resolve_atmosphere_before_building_mastsel_request(tmp_pat
     sim.load_setup_payload(store.read_setup())
 
     expected = [0.16, 0.31, 0.27, 0.98 * 0.7e-6 / (0.8 * u.arcsec).to_value(u.rad)] * u.m
-    for i, r0 in enumerate(expected):
-        row = add_runtime_derived_options(store.read_sim_options(i))
+    rows = [(i, add_runtime_derived_options(store.read_sim_options(i))) for i in range(len(expected))]
+    sim.prepare_runtime_options(rows)
+    for (i, row), r0 in zip(rows, expected, strict=True):
         assert u.isclose(row["r0"], r0)
-        request = sim._build_request(sim.create(i, row))
+        request = sim._prepared_requests[i]
         assert u.isclose(request.atmosphere.fried_parameter, r0)
         assert u.isclose(request.atmosphere.reference_wavelength, setup["atm_wavelength"])
 
@@ -621,8 +701,9 @@ def test_fixed_photometry_uses_model_zeropoint_for_default_magnitudes(tmp_path, 
     store = SimulationStore(path)
     sim = create_simulation_from_payload(store.read_simulation())
     sim.load_setup_payload(store.read_setup())
-    request = sim._build_request(sim.create(0, add_runtime_derived_options(store.read_sim_options(0))))
-    assert request.ngs_magnitude_zeropoint is None
+    row = add_runtime_derived_options(store.read_sim_options(0))
+    sim.prepare_runtime_options([(0, row)])
+    request = sim._prepared_requests[0]
     photometry = WFSPhotometryConfig(telescope_diameter=8 * u.m, n_channels=16, frame_rate=500 * u.Hz, zeropoint=fixed)
     photons = magnitudes_to_photons_per_frame(request.ngs_magnitude, photometry)
     assert u.allclose(photons, [100] * u.photon)
@@ -656,14 +737,18 @@ def test_mastsel_rows_reuse_model_across_profiles_and_payload_rebind(tmp_path):
     sim.load_setup_payload(setup)
     options = _options()
     options.pop(schema.KEY_OPTION_R0, None)
+    sim.prepare_runtime_options([(0, options)])
     first_row = sim.create(0, options)
-    first = sim._build_request(first_row)
+    first = sim._prepared_requests[0]
     sim.load_setup_payload({**setup, "ngs_magnitude_zeropoint": 2 * setup["ngs_magnitude_zeropoint"]})
-    second_row = sim.create(1, {**options, "atm_profile_id": 1})
-    second = sim._build_request(second_row)
-    assert first_row.runtime["model"] is second_row.runtime["model"]
-    assert first.ngs_magnitude_zeropoint == setup["ngs_magnitude_zeropoint"].astype(sim.dtype)
-    assert second.ngs_magnitude_zeropoint == 2 * first.ngs_magnitude_zeropoint
+    assert sim._prepared_requests is None
+    second_options = {**options, "atm_profile_id": 1}
+    sim.prepare_runtime_options([(1, second_options)])
+    second_row = sim.create(1, second_options)
+    second = sim._prepared_requests[1]
+    model = first_row.runtime["model"]
+    assert second_row.runtime["model"] is model
+    assert model.ngs_magnitude_zeropoint == 3.0e10 * u.photon / (u.m**2 * u.s)
     assert first.atmosphere.fried_parameter != second.atmosphere.fried_parameter
     assert second.atmosphere.fried_parameter == 0.22 * u.m
     np.testing.assert_array_equal(second.atmosphere.wind_speeds.to_value(u.m / u.s), [7, 13])
@@ -707,6 +792,7 @@ def test_hybrid_subclass_can_customize_science_provider_at_load(
         schema.KEY_OPTION_SCI_DX: np.array([0.25, -0.25], dtype=np.float32) * u.arcsec,
         schema.KEY_OPTION_SCI_DY: np.array([0.5, 0.5], dtype=np.float32) * u.arcsec,
     }
+    sim.prepare_runtime_options([(0, options)])
     context = sim.create(0, options)
     assert context.runtime["model"] is sim._model
     sim.run(context)
@@ -783,7 +869,9 @@ def test_hybrid_run_calls_mastsel_with_metrics_and_converts_units(tmp_path: Path
         return evaluate(provider, **coordinates)
 
     monkeypatch.setattr(hybrid_ao_psf.PsfMetricInterpolator, "evaluate", count_evaluations)
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
     assert not evaluations and not science_positions
     sim.run(context)
     assert len(science_positions) == 1
@@ -856,7 +944,9 @@ def test_hybrid_run_calls_upstream_engine_once(
     sim = HybridSimulation()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
 
     sim.run(context)
 
@@ -892,8 +982,10 @@ def test_hybrid_subclass_forwards_exact_correction_once(tmp_path, monkeypatch):
         return sentinel
 
     monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", engine)
-    for index in range(2):
-        context = sim.create(index, _options())
+    work_items = [(index, _options()) for index in range(2)]
+    sim.prepare_runtime_options(work_items)
+    for index, options in work_items:
+        context = sim.create(index, options)
         sim.run(context)
         assert context.runtime[HybridSimulation.KEY_RUNTIME_RESULT] is sentinel
     assert len(configured) == 1
@@ -933,7 +1025,9 @@ def test_hybrid_adapter_runs_real_mastsel(tmp_path: Path) -> None:
         )
     )
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
 
     sim.run(context)
     sim.finalize(context)
@@ -1065,7 +1159,9 @@ def test_hybrid_stats_preprocessing_receives_psf_metadata_without_source_meta(
     sim = ObservingHybrid()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
     context.runtime["extra_stat_fields"] = dict(sim.extra_stat_fields)
 
     sim.run(context)
@@ -1239,7 +1335,9 @@ def test_hybrid_debug_diagnostics_include_full_ctot_and_runtime_ini(
     sim = HybridSimulation()
     sim.load_simulation_payload(_simulation_payload(tmp_path, diagnostics_level="debug"))
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
     sim.run(context)
     sim.finalize(context)
 
@@ -1325,7 +1423,9 @@ def test_hybrid_diagnostic_extension_fields_are_appended(
     assert "project/custom_scalar" in payload["diagnostic_fields"]
     sim.load_simulation_payload(payload)
     sim.load_setup_payload(_setup_payload())
-    context = sim.create(0, _options())
+    options = _options()
+    sim.prepare_runtime_options([(0, options)])
+    context = sim.create(0, options)
     sim.run(context)
     sim.finalize(context)
 

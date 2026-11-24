@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import importlib
 from typing import Any, Type
+from uuid import UUID, uuid4
 
 from joblib import Parallel, delayed
 import numpy as np
@@ -282,8 +283,8 @@ def prepare_setup_payload(simulation: Simulation, setup_cfg: Mapping[str, Any]) 
 
 # Runtime options preparation
 
-def _prepare_runtime_options(store: SimulationStore, index: int) -> dict[str, Any]:
-    """Load and augment one simulation's runtime options.
+def _read_runtime_option_row(store: SimulationStore, index: int) -> dict[str, Any]:
+    """Read one saved options row and add runtime-derived values.
 
     Args:
         store: Dataset store.
@@ -523,11 +524,16 @@ def _run_simulations_serial(
     succeeded = 0
     failed = 0
 
-    for index in indices:
+    work_items = [
+        (int(index), _read_runtime_option_row(store, int(index)))
+        for index in indices
+    ]
+
+    simulation.prepare_runtime_options(work_items)
+
+    for index, options in work_items:
         attempted += 1
-        idx = int(index)
-        options = _prepare_runtime_options(store, idx)
-        outcome = _execute_simulation_index(simulation, idx, options, verbose=verbose)
+        outcome = _execute_simulation_index(simulation, index, options, verbose=verbose)
         dsucceeded, dfailed = _persist_run_outcome(
             store,
             outcome,
@@ -540,16 +546,22 @@ def _run_simulations_serial(
     return RunSummary(attempted=attempted, succeeded=succeeded, failed=failed)
 
 
+# Each worker process retains one simulation for its current execution pass.
+_worker_simulation: tuple[UUID, Simulation] | None = None
+
+
 def _run_worker_chunk(
+    run_id: UUID,
     simulation_payload: Mapping[str, Any],
     setup_payload: Mapping[str, Any],
     work_items: tuple[tuple[int, dict[str, Any]], ...],
     *,
     verbose: bool,
 ) -> list[_RunOutcome]:
-    """Run one worker chunk and return ordered in-memory outcomes.
+    """Run one chunk on the worker's simulation for this execution pass.
 
     Args:
+        run_id: Identifier shared by all chunks in this execution pass.
         simulation_payload: Persisted ``/simulation`` mapping.
         setup_payload: Persisted ``/setup`` mapping.
         work_items: Ordered ``(index, options)`` pairs assigned to this worker.
@@ -558,16 +570,25 @@ def _run_worker_chunk(
     Returns:
         Ordered list of per-index run outcomes.
     """
-    try:
-        simulation = create_simulation_from_payload(simulation_payload)
-        simulation.load_setup_payload(setup_payload)
-        simulation.warmup_worker()
-    except Exception as exc:
-        failure_message = f"{type(exc).__name__}: {exc}" if verbose else None
-        return [
-            _RunOutcome(index=int(index), failure_message=failure_message)
-            for index, _options in work_items
-        ]
+    global _worker_simulation
+
+    if _worker_simulation is not None and _worker_simulation[0] == run_id:
+        simulation = _worker_simulation[1]
+    else:
+        _worker_simulation = None
+        try:
+            simulation = create_simulation_from_payload(simulation_payload)
+            simulation.load_setup_payload(setup_payload)
+            simulation.warmup_worker()
+        except Exception as exc:
+            failure_message = f"{type(exc).__name__}: {exc}" if verbose else None
+            return [
+                _RunOutcome(index=int(index), failure_message=failure_message)
+                for index, _options in work_items
+            ]
+        _worker_simulation = (run_id, simulation)
+
+    simulation.prepare_runtime_options(work_items)
 
     return [
         _execute_simulation_index(simulation, index, options, verbose=verbose)
@@ -603,6 +624,7 @@ def _run_simulations_parallel(
 
     simulation_payload = store.read_simulation()
     setup_payload = store.read_setup()
+    run_id = uuid4()
     parallel_pool = Parallel(
         n_jobs=num_workers,
         backend="loky",
@@ -614,12 +636,13 @@ def _run_simulations_parallel(
     for start in range(0, num_indices, outer_chunk_size):
         outer_indices = indices[start : start + outer_chunk_size]
         work_items = [
-            (int(index), _prepare_runtime_options(store, int(index)))
+            (int(index), _read_runtime_option_row(store, int(index)))
             for index in outer_indices
         ]
         worker_chunks = _chunk_work_items(work_items, chunk_multiple=chunk_multiple)
         chunk_results = parallel_pool(
             delayed(_run_worker_chunk)(
+                run_id,
                 simulation_payload,
                 setup_payload,
                 chunk,
