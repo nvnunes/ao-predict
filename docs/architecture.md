@@ -475,7 +475,8 @@ and any simulation-level metadata it appends during payload preparation.
 
 Hybrid AO PSF owns interpolation evaluation, effective MASTSEL translation
 and execution, Ctot conditioning, finite-field blur, jitter, and scientific
-diagnostics. The AO adapter passes the requested level to Hybrid and uses the fields Hybrid
+diagnostics. The AO adapter passes the batch level as `diagnostics` to
+Hybrid's `simulate()` and uses the fields Hybrid
 declares. AO Predict reads `ngs_used` from the option row to align per-star diagnostics with batch NGS slots and
 passes the values to AO Core for storage.
 

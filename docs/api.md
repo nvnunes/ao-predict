@@ -523,15 +523,17 @@ dataset, an omitted `ee_center` uses the dataset's effective value.
 
 For TIPTOP, MASTSEL and E2E-Calibrated, set
 `specific_fields["ngs_magnitude_zeropoint"]` to the zero-magnitude photon flux
-in `photon / (m2 s)` for the row magnitude standard. AO Predict uses this
-zeropoint to derive default row magnitudes from the INI detector counts.
+in `photon / (m2 s)` for the row magnitude standard. When batch options omit
+NGS inputs, AO Predict uses `[sources_LO] Magnitude` in source order. An INI
+with `[sensor_LO] NumberPhotons` instead supplies detector counts, which AO
+Predict converts using the applicable zeropoint.
 
 At prediction time, TIPTOP converts row magnitudes to photons per frame using
 the LO-WFS subaperture area and frame rate. MASTSEL uses the effective rate per
 subaperture in `photon / s`. E2E-Calibrated converts row magnitudes to photons
 per frame using the photometry saved with its coma and sensing calibrations.
-HO PSF-Driven uses its fixed INI zeropoint for both default row magnitudes
-and the conversion to photons per frame.
+HO PSF-Driven uses its fixed INI zeropoint for conversions between
+magnitudes and detector counts.
 
 ### `OptionsConfig`
 

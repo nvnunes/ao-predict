@@ -10,6 +10,7 @@ import pytest
 from astropy import units as u
 
 from ao_predict.simulation import SimulationResult, TiptopBaseConfig, TiptopSimulation
+from ao_predict.simulation.config import add_runtime_derived_options
 
 
 def _ini_text() -> str:
@@ -372,6 +373,30 @@ def test_tiptop_prepare_options_payload_loads_defaults_from_ini(
         rtol=0,
         atol=1e-12,
     )
+
+
+def test_tiptop_writes_detector_counts_for_ini_magnitudes(tmp_path):
+    sim = TiptopSimulation()
+    ini_path = tmp_path / "tiptop.ini"
+    ini_path.write_text(
+        _ini_text().replace("NumberPhotons=[100]\n", "").replace(
+            "Azimuth=[0.0]\n", "Azimuth=[0.0]\nMagnitude=[14.5]\n"
+        )
+    )
+    sim.load_simulation_payload(_prepare_simulation_payload(sim, {"config_path": str(ini_path)}))
+    setup_payload = sim.prepare_setup_payload(
+        {"ee_apertures": [50] * u.mas},
+        {"ngs_magnitude_zeropoint": 3e10 * u.photon / (u.m**2 * u.s)},
+    )
+    sim.load_setup_payload(setup_payload)
+    options = sim.prepare_options_payload(1, setup_payload, {})
+    row = add_runtime_derived_options({key: value[0] for key, value in options.items()})
+    context = sim.create(0, row)
+
+    effective = context.runtime["effective_parser"]
+    assert effective["sensor_LO"]["NumberPhotons"] == "[24]"
+    assert "Magnitude" not in effective["sources_LO"]
+    assert sim.base_config.parser["sources_LO"]["Magnitude"] == "[14.5]"
 
 
 @pytest.mark.parametrize('full_flux', [False, True])

@@ -275,6 +275,7 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
         )
 
         if parser.has_section("sources_LO"):
+            parser.remove_option("sources_LO", "Magnitude")
             self._write_source_geometry_fields(parser, "sources_LO", active_ngs.r, active_ngs.theta)
 
         photons_per_frame = magnitudes_to_photons_per_frame(

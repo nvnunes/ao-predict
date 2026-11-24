@@ -707,6 +707,52 @@ def test_dataset_rows_resolve_atmosphere_before_building_mastsel_request(tmp_pat
         assert u.isclose(request.atmosphere.reference_wavelength, setup["atm_wavelength"])
 
 
+@pytest.mark.parametrize("explicit_ngs", [False, True])
+def test_hybrid_initialization_reads_ini_magnitudes_as_ngs_defaults(tmp_path, explicit_ngs):
+    ini, _, _ = _write_hybrid_inputs(tmp_path)
+    ini.write_text(
+        ini.read_text()
+        .replace("NumberPhotons=[100]\n", "")
+        .replace(
+            "Zenith=[0.0]\nAzimuth=[0.0]\n",
+            "Zenith=[2.0, 4.0]\nAzimuth=[30.0, 60.0]\nMagnitude=[15.0, 16.0]\n",
+        )
+    )
+    options = {"zenith_angle": [20, 20] * u.deg}
+    if explicit_ngs:
+        options.update({
+            "ngs_r": [[3.0], [5.0]] * u.arcsec,
+            "ngs_theta": [[15.0], [45.0]] * u.deg,
+            "ngs_magnitude": [[17.0], [18.0]] * u.mag,
+        })
+
+    dataset = tmp_path / "hybrid.h5"
+    ao_predict.init_dataset(InitDatasetRequest(
+        dataset_path=dataset,
+        simulation={"name": "hybrid", "config_path": str(ini)},
+        setup={
+            "ee_apertures": [50] * u.mas,
+            "ngs_magnitude_zeropoint": 3e10 * u.photon / (u.m**2 * u.s),
+        },
+        options=OptionsConfig(options),
+    ))
+
+    store = SimulationStore(dataset)
+    for index in range(2):
+        row = store.read_sim_options(index)
+        if explicit_ngs:
+            expected_r = options["ngs_r"][index]
+            expected_theta = options["ngs_theta"][index]
+            expected_magnitudes = options["ngs_magnitude"][index]
+        else:
+            expected_r = [2.0, 4.0] * u.arcsec
+            expected_theta = [30.0, 60.0] * u.deg
+            expected_magnitudes = [15.0, 16.0] * u.mag
+        np.testing.assert_array_equal(row["ngs_r"], expected_r)
+        np.testing.assert_array_equal(row["ngs_theta"], expected_theta)
+        np.testing.assert_array_equal(row["ngs_magnitude"], expected_magnitudes)
+
+
 @pytest.mark.parametrize("setup_factor", [None, 2.0])
 def test_fixed_photometry_uses_model_zeropoint_for_default_magnitudes(tmp_path, monkeypatch, setup_factor):
     ini, _, _ = _write_hybrid_inputs(tmp_path)
@@ -955,16 +1001,16 @@ def test_hybrid_run_calls_upstream_engine_once(
         "hybrid_ao_psf.mastsel.model._load_mavis_lo",
         lambda: _fake_mavis_lo(np.zeros((2, 2, 2), dtype=float)),
     )
-    calls: list[tuple[object, object]] = []
+    calls: list[tuple[object, object, str]] = []
 
-    def observed_simulate(request, *, lo_model):
+    def observed_simulate(request, *, lo_model, diagnostics):
         assert lo_model.ctot_correction is None
-        calls.append((request, lo_model))
-        return hybrid_ao_psf.simulate(request, lo_model=lo_model)
+        calls.append((request, lo_model, diagnostics))
+        return hybrid_ao_psf.simulate(request, lo_model=lo_model, diagnostics=diagnostics)
 
     monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", observed_simulate)
     sim = HybridSimulation()
-    sim.load_simulation_payload(_simulation_payload(tmp_path))
+    sim.load_simulation_payload(_simulation_payload(tmp_path, diagnostics_level="validation"))
     sim.load_setup_payload(_setup_payload())
     options = _options()
     sim.prepare_runtime_options([(0, options)])
@@ -973,9 +1019,10 @@ def test_hybrid_run_calls_upstream_engine_once(
     sim.run(context)
 
     assert len(calls) == 1
-    request, lo_model = calls[0]
+    _, lo_model, diagnostics = calls[0]
     assert lo_model.non_psd_policy.value == "error"
-    assert request.diagnostics_level.value == "none"
+    assert diagnostics == "validation"
+    assert context.runtime[HybridSimulation.KEY_RUNTIME_RESULT].diagnostics is not None
     assert lo_model.science_psfs is sim._model.science_psfs
     assert lo_model.ngs_metrics is sim._model.ngs_metrics
     assert isinstance(context.runtime[HybridSimulation.KEY_RUNTIME_RESULT], HybridResult)
@@ -998,7 +1045,7 @@ def test_hybrid_subclass_forwards_exact_correction_once(tmp_path, monkeypatch):
     calls = []
     sentinel = object()
 
-    def engine(request, *, lo_model):
+    def engine(request, *, lo_model, diagnostics):
         calls.append(lo_model)
         assert lo_model.ctot_correction is correction
         return sentinel

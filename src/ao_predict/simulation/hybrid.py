@@ -12,7 +12,6 @@ from astropy import units as u
 from hybrid_ao_psf import (
     DEFAULT_LO_MODEL,
     BaseModel,
-    DiagnosticsLevel,
     HybridConfiguration,
     HybridRequest,
     HybridResult,
@@ -286,7 +285,6 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         wavelengths = []
         zenith_angles = []
         atmospheres = []
-        diagnostics_level = DiagnosticsLevel(self.diagnostics_level)
 
         base_science_positions = np.column_stack(polar_to_cartesian(setup.sci_r, setup.sci_theta))
 
@@ -318,7 +316,6 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             wavelength=wavelengths,
             zenith_angle=zenith_angles,
             atmosphere=atmospheres,
-            diagnostics_level=diagnostics_level,
         )
 
         self._prepared_requests = dict(zip(row_indices, requests, strict=True))
@@ -370,7 +367,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             raise KeyError(f"No Hybrid request was prepared for row {context.index}.")
 
         request = self._prepared_requests[context.index]
-        context.runtime[self.KEY_RUNTIME_RESULT] = simulate(request, lo_model=context.runtime["model"])
+        context.runtime[self.KEY_RUNTIME_RESULT] = simulate(
+            request, lo_model=context.runtime["model"], diagnostics=self.diagnostics_level
+        )
 
     def _extract_psfs(self, context: SimulationContext) -> np.ndarray | None:
         """Extract the Hybrid PSF cube from runtime state.

@@ -507,14 +507,7 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
         config: TiptopBaseConfig,
         ngs_magnitude_zeropoint: u.Quantity,
     ) -> dict[str, np.ndarray] | None:
-        """Resolve the default NGS geometry and convert photon counts to magnitudes."""
-        low_order_detector = DetectorConfig.low_order_from_ini(config.parser)
-        photometry = self._get_ngs_photometry_config(
-            config._telescope,
-            low_order_detector,
-            LoopConfig.from_ini(config.parser, stage="LO"),
-            ngs_magnitude_zeropoint,
-        )
+        """Read default NGS geometry and magnitudes or derive them from detector counts."""
         low_order_sources = SourceConfig.from_ini(config.parser, "sources_LO")
         if (
             low_order_sources is None
@@ -522,19 +515,29 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
             or low_order_sources.azimuth is None
         ):
             return None
-        if low_order_detector is None or low_order_detector.photons_per_frame is None:
-            return None
-        photons = low_order_detector.photons_per_frame
-        if photons.size == 1 and low_order_sources.zenith.size > 1:
-            photons = np.full(low_order_sources.zenith.size, photons[0].value) * u.photon
-        if photons.size != low_order_sources.zenith.size:
-            raise ValueError(
-                "TIPTOP sensor_LO.NumberPhotons length must match NGS count from sources_LO Zenith/Azimuth."
-            )
+        magnitudes = low_order_sources.magnitudes
+        if magnitudes is None:
+            low_order_detector = DetectorConfig.low_order_from_ini(config.parser)
+            if low_order_detector is None or low_order_detector.photons_per_frame is None:
+                return None
+            photons = low_order_detector.photons_per_frame
+            num_ngs = low_order_sources.zenith.size
+            if photons.size == 1 and num_ngs > 1:
+                photons = np.full(num_ngs, photons[0].value) * u.photon
+            if photons.size != num_ngs:
+                raise ValueError(
+                    "TIPTOP sensor_LO.NumberPhotons length must match NGS count from sources_LO Zenith/Azimuth."
+                )
 
-        ngs_magnitude = photons_per_frame_to_magnitudes(photons, photometry).to_value(u.mag)
+            photometry = self._get_ngs_photometry_config(
+                config._telescope,
+                low_order_detector,
+                LoopConfig.from_ini(config.parser, stage="LO"),
+                ngs_magnitude_zeropoint,
+            )
+            magnitudes = photons_per_frame_to_magnitudes(photons, photometry)
         return {
             schema.KEY_OPTION_NGS_R: low_order_sources.zenith.to_value(u.arcsec),
             schema.KEY_OPTION_NGS_THETA: low_order_sources.azimuth.to_value(u.deg),
-            schema.KEY_OPTION_NGS_MAGNITUDE: np.asarray(ngs_magnitude, dtype=float).reshape(-1),
+            schema.KEY_OPTION_NGS_MAGNITUDE: magnitudes.to_value(u.mag),
         }
