@@ -160,25 +160,55 @@ def test_stats_preserve_full_flux_and_scalar_fwhm(oversampling, peak_method):
     np.testing.assert_allclose(fwhm.value, crop_fwhm.value, rtol=1e-10)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("full_flux", [False, True])
+def test_extraction_preserves_native_images_and_matches_normalization(monkeypatch, dtype, full_flux):
+    final = np.array([[0.0, -1e-8], [0.7, 0.2]])
+    ho = np.array([[0.15, 0.20], [0.15, 0.0]])
+    originals = final.copy(), ho.copy()
+    runtime = SimpleNamespace(
+        nWvl=1,
+        LOisOn=True,
+        doConvolve=True,
+        doConvolveAsterism=True,
+        fullFluxNormalization=full_flux,
+        results=[SimpleNamespace(sampling=final)],
+        psfLongExpPointingsArr=[SimpleNamespace(sampling=ho)],
+    )
+    denominator = 1.0 if full_flux else 2.0
+    monkeypatch.setattr(
+        "ao_predict.simulation.tiptop.tiptop_full_flux_denominators",
+        lambda _: np.array([denominator]),
+    )
+    sim = TiptopSimulation()
+    sim._dtype = np.dtype(dtype)
+    restored = originals[0] if full_flux else originals[0] * originals[1].sum()
+    expected = np.maximum(restored / denominator, 0.0).astype(dtype)
+    result = sim._extract_tiptop_psfs(runtime)
+    assert result.dtype == dtype
+    assert not np.shares_memory(final, result)
+    np.testing.assert_array_equal(result[0], expected)
+    np.testing.assert_array_equal(final, originals[0])
+    np.testing.assert_array_equal(ho, originals[1])
+
+
 def test_normalization_bounds_negative_interpolation_power_without_crop_rescaling():
     runtime = _runtime()
     denominator = tiptop_full_flux_denominators(runtime)[0]
     raw = np.zeros((1, 8, 8))
     raw[0, 4, 4] = 0.5 * denominator
     raw[0, 0, 0] = -1e-8 * denominator
-    original = raw.copy()
     simulation = TiptopSimulation()
-    normalized = simulation._normalize_tiptop_psfs(raw, runtime)
+    normalized = simulation._normalize_tiptop_psfs_in_place(raw.copy(), runtime)
     assert normalized.sum() == pytest.approx(0.5)
     assert normalized.min() == 0.0
-    np.testing.assert_array_equal(raw, original)
     raw[0, 0, 0] = -1e-3 * denominator
     with pytest.raises(ValueError, match="negative interpolation power"):
-        simulation._normalize_tiptop_psfs(raw, runtime)
+        simulation._normalize_tiptop_psfs_in_place(raw.copy(), runtime)
     raw[:] = -5e-7 * denominator
     raw[0, 4, 4] = 0.5 * denominator
     with pytest.raises(ValueError, match="negative interpolation power"):
-        simulation._normalize_tiptop_psfs(raw, runtime)
+        simulation._normalize_tiptop_psfs_in_place(raw.copy(), runtime)
 
 
 def test_extraction_rejects_incomplete_or_deferred_outputs():

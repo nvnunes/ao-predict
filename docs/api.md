@@ -492,7 +492,7 @@ Raises:
 
 Use `specific_fields` for simulation-specific passthrough keys.
 An explicit `dtype` becomes `simulation.precision`; the mapping/YAML equivalent
-is `precision: float32|float64`. If omitted, Hybrid uses its configured precision.
+is `precision: float32|float64`. If omitted, prediction uses float32.
 AO Predict uses the loaded simulation’s precision for dataset storage. An
 omitted precision field in the saved file represents float32 for new datasets.
 Shared preprocessing, statistics, metadata and PSFs follow the effective

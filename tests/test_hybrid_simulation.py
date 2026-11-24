@@ -296,6 +296,28 @@ def test_model_hook_runs_once_per_load_and_accepts_libraries_from_the_ini(tmp_pa
     assert sim._model is built[1]
 
 
+def test_model_hook_cannot_change_bound_precision(tmp_path):
+    class InstrumentHybrid(HybridSimulation):
+        change_precision = False
+
+        def _customize_model(self, model, simulation_payload):
+            if self.change_precision:
+                return replace(model, dtype=np.float32)
+            return model
+
+    sim = InstrumentHybrid()
+    payload = {**_simulation_payload(tmp_path), "precision": "float64"}
+    sim.load_simulation_payload(payload)
+    original = sim._model
+    sim.change_precision = True
+
+    with pytest.raises(ValueError, match="preserve the dataset precision"):
+        sim.load_simulation_payload(payload)
+
+    assert sim._model is original
+    assert sim.dtype == np.float64
+
+
 @pytest.mark.parametrize(
     ("lo_model", "error"),
     [

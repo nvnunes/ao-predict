@@ -406,6 +406,47 @@ def test_plot_metric_field_comparison_uses_delegate_plotter_kwargs() -> None:
         plt.close(fig)
 
 
+@pytest.mark.parametrize("comparison", [MetricComparison.DIFFERENCE, MetricComparison.RELATIVE_PERCENT])
+@pytest.mark.parametrize(
+    ("left_dtype", "right_dtype", "delta", "expected_dtype"),
+    [
+        (np.float32, np.float32, 0.125, np.float32),
+        (np.float64, np.float64, 1e-6, np.float64),
+        (np.float32, np.float64, 1e-6, np.float64),
+        (np.uint16, np.uint16, -1, np.float32),
+    ],
+)
+def test_plot_metric_field_comparison_preserves_input_precision(
+    comparison, left_dtype, right_dtype, delta, expected_dtype
+):
+    key = schema.KEY_STATS_FWHM
+    left = np.array([90.0, 80.0, 70.0], dtype=left_dtype)
+    right = np.array([90.0 + delta, 80.0 + delta, 70.0 + delta], dtype=right_dtype)
+    expected = right.astype(expected_dtype) - left.astype(expected_dtype)
+    if comparison is MetricComparison.RELATIVE_PERCENT:
+        expected = 100.0 * expected / left.astype(expected_dtype)
+    values = []
+
+    def record(simulation, metric_name, **kwargs):
+        values.append(simulation.stats[metric_name])
+        return plot_metric_field(simulation, metric_name, **kwargs)
+
+    fig = plot_metric_field_comparison(
+        _make_simulation(stats={key: left}),
+        _make_simulation(stats={key: right}),
+        labels=("Left", "Right"),
+        metric_name=key,
+        comparison=comparison,
+        field_plotter=record,
+    )
+    try:
+        assert values[-1].dtype == expected_dtype
+        np.testing.assert_array_equal(values[-1], expected)
+        assert np.all(np.sign(values[-1]) == np.sign(delta))
+    finally:
+        plt.close(fig)
+
+
 def test_plot_metric_field_comparison_accepts_prepared_grid_row() -> None:
     grid = prepare_metric_field_comparison_grid(1, figure_size=(8.0, 3.0))
     fig = plot_metric_field_comparison(

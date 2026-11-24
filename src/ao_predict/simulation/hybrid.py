@@ -64,7 +64,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     blur, jitter, and the scientific diagnostics for each level.
 
     The INI at ``config_path`` supplies Hybrid's model settings and library paths.
-    The dataset's explicit precision overrides the precision in the INI.
+    The dataset selects prediction precision when the model is loaded.
     """
 
     _VERSION = "0.0.3"
@@ -138,13 +138,15 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
         """Load and validate the prediction libraries and bind the configured model."""
         configuration = self._load_model_configuration(simulation_payload)
-        model = load_model(configuration)
+        model = load_model(configuration, dtype=simulation_payload.get(schema.KEY_SIMULATION_PRECISION))
         model = self._customize_model(model, simulation_payload)
         if not isinstance(model, BaseModel):
             raise TypeError("_customize_model() must return a Hybrid model.")
+        if model.dtype != configuration.dtype:
+            raise ValueError("_customize_model() must preserve the dataset precision.")
 
         fields = _normalize_diagnostic_field_specs(simulation_payload.get(schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS, {}))
-        super().load_simulation_payload({**simulation_payload, schema.KEY_SIMULATION_PRECISION: configuration.dtype.name})
+        super().load_simulation_payload(simulation_payload)
         self._model = model
         self._prepared_requests = None
         self._diagnostic_fields = fields
@@ -159,8 +161,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     def _customize_model(self, model: BaseModel, simulation_payload: Mapping[str, Any]) -> BaseModel:
         """Return the newly constructed model with any instrument-specific adjustments.
 
-        Attach instrument state to the returned model. The simulation keeps
-        its current model until payload validation and binding succeed.
+        Attach instrument state to the returned model and preserve its dtype.
+        The simulation keeps its current model until the new model and payload
+        have been validated and bound.
         """
         return model
 
@@ -275,7 +278,6 @@ class HybridSimulation(TiptopConfigBackedSimulation):
 
         setup = self.setup
         model = self._bound_model
-        dtype = self.dtype
 
         row_indices = []
         science_positions = []
@@ -317,7 +319,6 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             zenith_angle=zenith_angles,
             atmosphere=atmospheres,
             diagnostics_level=diagnostics_level,
-            dtype=dtype,
         )
 
         self._prepared_requests = dict(zip(row_indices, requests, strict=True))

@@ -49,8 +49,8 @@ Behavior:
 ### Simulation Output Precision
 
 `ao-predict simulate init CONFIG --precision float32|float64` overrides YAML
-`simulation.precision` and Hybrid INI precision. Omitting the flag preserves
-configuration/default resolution. The dataset stores the effective choice;
+`simulation.precision`. If both are omitted, output precision defaults to
+float32. The dataset stores the effective choice;
 run/retry/resume use it. A supplied resume/check configuration with a conflicting
 precision fails ordinary configuration matching.
 

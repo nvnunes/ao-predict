@@ -25,10 +25,9 @@ from ao_predict.simulation.config import normalize_simulation_config
 from ao_predict.simulation.runner import create_simulation_from_config
 
 
-@pytest.mark.parametrize("requested, dtype", [(np.float32, np.float32), (np.float64, np.float64), (None, np.float64)])
+@pytest.mark.parametrize("requested, dtype", [(np.float32, np.float32), (np.float64, np.float64), (None, np.float32)])
 def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, requested, dtype):
     ini, science, ngs = _write_hybrid_inputs(tmp_path)
-    ini.write_text(ini.read_text().replace("[hybrid]", "[hybrid]\nprecision=float64"))
     request = InitDatasetRequest(
         dataset_path=tmp_path / "dataset.h5",
         simulation=SimulationConfig(
@@ -67,7 +66,7 @@ def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, req
     init_dataset(request)
     validate_dataset_matches_request(request.dataset_path, request)
     store = SimulationStore(request.dataset_path)
-    assert store.read_simulation()["precision"] == np.dtype(dtype).name
+    assert store.read_simulation().get("precision", "float32") == np.dtype(dtype).name
     assert (
         run_simulations_by_state(
             request.dataset_path, indexes=[0], num_workers=1
@@ -116,7 +115,7 @@ def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, req
 
 
 @pytest.mark.parametrize("precision_key", ["precision", "Precision"])
-def test_ini_precision_and_typed_override(tmp_path, monkeypatch, precision_key):
+def test_legacy_ini_precision_is_ignored_and_typed_precision_is_used(tmp_path, monkeypatch, precision_key):
     ini, science, ngs = _write_hybrid_inputs(tmp_path)
     text = ini.read_text().replace("[hybrid]", f"[hybrid]\n{precision_key}=float64")
     ini.write_text(text, encoding="utf-8")
@@ -135,14 +134,14 @@ def test_ini_precision_and_typed_override(tmp_path, monkeypatch, precision_key):
         "config_path": ini.name,
     }
     simulation, payload = create_simulation_from_config(config)
-    assert simulation.dtype == np.float64 and payload["precision"] == "float64"
+    assert simulation.dtype == np.float32 and "precision" not in payload
     assert payload["base_config"] == text
     assert len(reads) == 1
     reads.clear()
     simulation, payload = create_simulation_from_config(
-        {**config, "precision": "float32"}
+        {**config, "precision": "float64"}
     )
-    assert simulation.dtype == np.float32 and payload["precision"] == "float32"
+    assert simulation.dtype == np.float64 and payload["precision"] == "float64"
     assert payload["base_config"] == text
     assert len(reads) == 1
     assert "precision" not in normalize_simulation_config(

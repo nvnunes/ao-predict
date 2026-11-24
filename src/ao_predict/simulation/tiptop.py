@@ -440,13 +440,14 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
                 psfs *= ho_power[:, None, None]
         except AttributeError as exc:
             raise ValueError("TIPTOP is missing final PSFs or retained pre-convolution state.") from exc
-        return self._normalize_tiptop_psfs(psfs, simulation)
+        return self._normalize_tiptop_psfs_in_place(psfs, simulation)
 
-    def _normalize_tiptop_psfs(self, psfs: np.ndarray, simulation: Any) -> np.ndarray:
+    def _normalize_tiptop_psfs_in_place(self, psfs: np.ndarray, simulation: Any) -> np.ndarray:
         """Normalize raw TIPTOP crops before persistence or further cropping.
 
         Args:
-            psfs: ``[M, Ny, Nx]`` science PSFs. For unmarked runtimes these
+            psfs: Owned, writable float64 science PSF cube with shape
+                ``[M, Ny, Nx]``. For unmarked runtimes these
                 are raw pixels before TIPTOP's convolution input division or
                 with that scaling restored. Marked full-flux pixels are
                 already on the complete-plane unit scale.
@@ -454,7 +455,7 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
                 :func:`tiptop_full_flux_denominators`.
 
         Returns:
-            Independent cube in this simulation's precision. Interpolation
+            The normalized cube in the simulation precision. Interpolation
             negatives up to 1e-6 per pixel and 1e-5 integrated full-flux
             fraction are clipped; the remaining crop is never sum-normalized.
 
@@ -465,7 +466,6 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
         denominators = tiptop_full_flux_denominators(simulation)
         if denominators.size != 1:
             raise ValueError("AO Predict PSF cubes require one TIPTOP science wavelength per simulation.")
-        psfs = np.array(psfs, dtype=np.float64, copy=True)
         psfs /= denominators[0]
         if psfs.ndim != 3 or not np.all(np.isfinite(psfs)):
             raise ValueError("TIPTOP PSFs must be a finite [M, Ny, Nx] cube.")
@@ -474,7 +474,8 @@ class TiptopSimulation(TiptopConfigBackedSimulation):
         negative = np.minimum(psfs, 0.0)
         if np.any(negative < -1.0e-6) or np.any(-negative.sum(axis=(-2, -1)) > 1.0e-5):
             raise ValueError("TIPTOP PSFs contain significant negative interpolation power.")
-        psfs = np.maximum(psfs, 0.0).astype(self.dtype)
+        np.maximum(psfs, 0.0, out=psfs)
+        psfs = psfs.astype(self.dtype, copy=False)
         _validate_tiptop_psfs(psfs)
         return psfs
 

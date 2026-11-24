@@ -24,14 +24,14 @@ The same suffix works on a fully qualified simulation class path.
 Preparation also records `/simulation/prediction_inputs_checksum`. Execution
 checks the saved adapter version and compares the current inputs with that
 checksum before running a pending or failed row.
-Loading calls `load_model_configuration(lo_model, ini)` with the embedded INI
-and optional precision. `load_model()` validates the PSF libraries as it opens
-them and constructs the model. Relative fitted inputs resolve against the original
+Loading uses the embedded INI to resolve the model settings and library
+paths. `load_model()` opens and validates the PSF libraries and constructs
+the model at the dataset precision. Relative fitted inputs resolve against the original
 INI directory even when the INI itself has been removed.
 
 An instrument adapter can override `_customize_model(model, simulation_payload)`
 to wrap the model’s science source or attach a `HybridCtotCorrection`. Return
-the configured model. MASTSEL uses its INI zeropoint for prediction and
+the model at the dataset precision. MASTSEL uses its INI zeropoint for prediction and
 the setup zeropoint for generating default magnitudes. HO PSF-Driven uses
 its configured zeropoint for both. Rows in a bound setup reuse the model.
 The adapter resolves each row's observation inputs and asks the model to build

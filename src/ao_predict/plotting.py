@@ -540,7 +540,7 @@ def _require_positive_scalar(mapping: _PlotMapping, key: str) -> float:
 def _require_1d_array(mapping: _PlotMapping, key: str) -> np.ndarray:
     if key not in mapping:
         raise ValueError(f"Missing required plotting field '{key}'.")
-    value = np.asarray(mapping[key], dtype=np.float32)
+    value = np.asarray(mapping[key])
     if value.ndim != 1:
         raise ValueError(f"Plotting field '{key}' must be a 1D array.")
     return value
@@ -568,7 +568,7 @@ def _select_psf(simulation: AnalysisSimulation, psf_index: int) -> np.ndarray:
         raise ValueError("AnalysisSimulation.psfs must be a 3D cube with shape (N, Y, X).")
     if psf_index < 0 or psf_index >= psfs.shape[0]:
         raise ValueError(f"psf_index {psf_index} is out of range for {psfs.shape[0]} PSFs.")
-    return np.asarray(psfs[psf_index], dtype=np.float32)
+    return psfs[psf_index]
 
 
 def _select_metric_values(
@@ -578,7 +578,7 @@ def _select_metric_values(
 ) -> np.ndarray:
     if metric_name not in simulation.stats:
         raise ValueError(f"Metric '{metric_name}' is not available in simulation.stats.")
-    values = np.asarray(simulation.stats[metric_name], dtype=np.float32)
+    values = np.asarray(simulation.stats[metric_name])
     if values.ndim == 0:
         values = values.reshape(1)
     elif values.ndim > 1:
@@ -617,7 +617,7 @@ def _with_metric_values(
             "options": dict(simulation.config["options"]),
         },
         _meta=dict(simulation.meta),
-        _stats={metric_name: np.asarray(metric_values, dtype=np.float32)},
+        _stats={metric_name: np.asarray(metric_values)},
     )
 
 
@@ -1453,15 +1453,18 @@ def plot_metric_field_comparison(
         norm=norm,
     )
 
+    # Differences of integer metrics need a floating result to avoid wraparound.
+    comparison_dtype = np.result_type(left_values.dtype, right_values.dtype, np.float32)
+    difference = np.subtract(right_values, left_values, dtype=comparison_dtype)
     if comparison is MetricComparison.DIFFERENCE:
-        comparison_values = right_values - left_values
+        comparison_values = difference
         comparison_metric_name = _DIFFERENCE_METRIC_NAME
         comparison_title = "Diff"
         comparison_value_suffix = ""
         comparison_precision = None
     elif comparison is MetricComparison.RELATIVE_PERCENT:
         with np.errstate(divide="ignore", invalid="ignore"):
-            comparison_values = 100.0 * (right_values - left_values) / left_values
+            comparison_values = 100.0 * difference / left_values
         comparison_metric_name = _RELATIVE_PERCENT_METRIC_NAME
         comparison_title = "Diff"
         comparison_value_suffix = "%"
