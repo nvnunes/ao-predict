@@ -420,8 +420,12 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
             raise ValueError(f"TIPTOP atmosphere.Wavelength must be > 0 to {purpose}.")
         return atm_wavelength_m
 
-    @staticmethod
+    def _get_telescope_collecting_area(self, telescope_config: TelescopeConfig) -> u.Quantity:
+        """Return the nominal TIPTOP aperture area for a validated telescope."""
+        return telescope_config.diameter**2
+
     def _get_ngs_photometry_config(
+        self,
         telescope_config: TelescopeConfig | None,
         low_order_detector: DetectorConfig | None,
         low_order_loop: LoopConfig | None,
@@ -435,7 +439,7 @@ class TiptopConfigBackedSimulation(ConfigBackedSimulation):
         if low_order_loop is None or low_order_loop.frame_rate is None:
             raise ValueError("TIPTOP config missing RTC.SensorFrameRate_LO required for ngs_magnitude conversion.")
         return WFSPhotometryConfig(
-            telescope_diameter=telescope_config.diameter,
+            collecting_area=self._get_telescope_collecting_area(telescope_config),
             n_channels=float(low_order_detector.lenslet_counts[0].value),
             frame_rate=low_order_loop.frame_rate,
             zeropoint=ngs_magnitude_zeropoint.to(u.photon / (u.m**2 * u.s)),

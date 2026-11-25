@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from ao_core.models.config import AtmosphereConfig
+from ao_core.models.config import AtmosphereConfig, TelescopeConfig
 from astropy import units as u
 from hybrid_ao_psf import (
     DEFAULT_LO_MODEL,
@@ -260,6 +260,13 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         ):
             raise ValueError("HybridSimulation requires at least one active NGS per row.")
         return options_payload
+
+    def _get_telescope_collecting_area(self, telescope_config: TelescopeConfig) -> u.Quantity:
+        """Use the bound model's NGS collecting area when it prescribes one."""
+        area = self._bound_model.ngs_collecting_area
+        if area is None:
+            return super()._get_telescope_collecting_area(telescope_config)
+        return area
 
     # Runtime lifecycle
 

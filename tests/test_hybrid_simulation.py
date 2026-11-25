@@ -754,10 +754,13 @@ def test_hybrid_initialization_reads_ini_magnitudes_as_ngs_defaults(tmp_path, ex
 
 
 @pytest.mark.parametrize("setup_factor", [None, 2.0])
-def test_fixed_photometry_uses_model_zeropoint_for_default_magnitudes(tmp_path, monkeypatch, setup_factor):
+@pytest.mark.parametrize("model_area", [None, 45])
+def test_default_photon_counts_use_model_photometry(tmp_path, monkeypatch, setup_factor, model_area):
     ini, _, _ = _write_hybrid_inputs(tmp_path)
     fixed = 1e10 * u.photon / (u.m**2 * u.s)
     monkeypatch.setattr(hybrid_ao_psf.MastselModel, "fixed_ngs_magnitude_zeropoint", property(lambda self: fixed))
+    if model_area is not None:
+        monkeypatch.setattr(hybrid_ao_psf.MastselModel, "ngs_collecting_area", property(lambda self: model_area * u.m**2))
     setup = {"ee_apertures": [50] * u.mas}
     if setup_factor is not None:
         setup["ngs_magnitude_zeropoint"] = setup_factor * fixed
@@ -772,7 +775,8 @@ def test_fixed_photometry_uses_model_zeropoint_for_default_magnitudes(tmp_path, 
     row = add_runtime_derived_options(store.read_sim_options(0))
     sim.prepare_runtime_options([(0, row)])
     request = sim._prepared_requests[0]
-    photometry = WFSPhotometryConfig(telescope_diameter=8 * u.m, n_channels=16, frame_rate=500 * u.Hz, zeropoint=fixed)
+    expected_area = (64 if model_area is None else model_area) * u.m**2
+    photometry = WFSPhotometryConfig(collecting_area=expected_area, n_channels=16, frame_rate=500 * u.Hz, zeropoint=fixed)
     photons = magnitudes_to_photons_per_frame(request.ngs_magnitude, photometry)
     assert u.allclose(photons, [100] * u.photon)
 
