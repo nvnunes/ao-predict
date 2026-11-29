@@ -136,7 +136,7 @@ def test_batch_declarations_preserve_hybrid_physical_precision(tmp_path, monkeyp
     ini, science, _ = _write_hybrid_inputs(tmp_path)
     config = replace(
         hybrid_ao_psf.load_model_configuration("mastsel", ini, dtype="float32"),
-        lo_model=hybrid_ao_psf.LowOrderModel.HO_PSF_DRIVEN,
+        lo_model=hybrid_ao_psf.LowOrderModel.ANALYTICAL,
         ngs_psf_file=science,
         noise_model="numerical",
     )
@@ -171,8 +171,8 @@ def test_preparing_another_ini_preserves_loaded_simulation(tmp_path: Path) -> No
 @pytest.mark.parametrize(("name", "expected"), [
     ("Hybrid", hybrid_ao_psf.DEFAULT_LO_MODEL),
     ("hybrid[mastsel]", "mastsel"),
-    ("Hybrid[e2e-calibrated]", "e2e-calibrated"),
-    ("ao_predict.simulation.hybrid:HybridSimulation[e2e-calibrated]", "e2e-calibrated"),
+    ("Hybrid[precomputed]", "precomputed"),
+    ("ao_predict.simulation.hybrid:HybridSimulation[precomputed]", "precomputed"),
 ])
 def test_preparation_records_model_from_simulation_name(tmp_path, name, expected, monkeypatch):
     ini = tmp_path / "model.ini"
@@ -322,7 +322,7 @@ def test_model_hook_cannot_change_bound_precision(tmp_path):
     ("lo_model", "error"),
     [
         ("unknown", "'unknown' is not a valid LowOrderModel"),
-        ("ho-psf-driven", "Unsupported HO PSF-Driven"),
+        ("analytical", "Unsupported HO PSF-Driven"),
     ],
 )
 def test_hybrid_propagates_model_configuration_errors(tmp_path, lo_model, error):
@@ -792,7 +792,7 @@ def test_hybrid_rejects_unsupported_simulation_settings(tmp_path, field):
         create_simulation_from_config({"name": "hybrid", "config_path": str(ini), field: "unusable"})
 
 
-@pytest.mark.parametrize("name", ["Tiptop[ho-psf-driven]", "ao_predict.simulation.tiptop:TiptopSimulation[mastsel]"])
+@pytest.mark.parametrize("name", ["Tiptop[analytical]", "ao_predict.simulation.tiptop:TiptopSimulation[mastsel]"])
 def test_simulation_rejects_unsupported_name_selector(name):
     with pytest.raises(ValueError, match="does not accept a simulation name selector"):
         create_simulation_from_config({"name": name})
@@ -1604,7 +1604,7 @@ def _ngs_samples() -> PsfMetricSamples:
 
 
 def test_e2e_debug_diagnostics_align_active_stars_to_batch_slots() -> None:
-    fields = hybrid_ao_psf.diagnostic_fields("e2e-calibrated", "debug", psf_shape=(4, 4))
+    fields = hybrid_ao_psf.diagnostic_fields("precomputed", "debug", psf_shape=(4, 4))
     used = np.array([True, False, True])
 
     gains = _slot_aligned(

@@ -186,18 +186,18 @@ TIPTOP usage:
 - `name: Tiptop` (short form) or `ao_predict.simulation.tiptop:TiptopSimulation`.
 - `config_path`: path to source INI file.
 
-Hybrid accepts `hybrid[mastsel]`, `hybrid[e2e-calibrated]` and
-`hybrid[ho-psf-driven]`. Bare `hybrid` selects MASTSEL. Set `config_path`
+Hybrid accepts `hybrid[mastsel]`, `hybrid[precomputed]` and
+`hybrid[analytical]`. Bare `hybrid` selects MASTSEL. Set `config_path`
 to the chosen model's INI. Relative library paths resolve from the INI
 directory. Select `none`, `validation` or `debug` for `diagnostics_level`.
 
-Save the following as `hybrid.yaml` beside a complete HO PSF-Driven
+Save the following as `hybrid.yaml` beside a complete analytical
 `hybrid.ini` with source coordinates, science wavelength and detector
 photon counts covering the observation.
 
 ```yaml
 simulation:
-  name: hybrid[ho-psf-driven]
+  name: hybrid[analytical]
   config_path: hybrid.ini
   diagnostics_level: validation
 setup:
@@ -220,12 +220,12 @@ Core required key:
 - `ee_apertures`
 
 Most simulation-specific setup values are resolved by the simulation implementation (for TIPTOP, usually from INI).
-TIPTOP, MASTSEL and E2E-Calibrated require `setup.ngs_magnitude_zeropoint`,
+TIPTOP, MASTSEL and the precomputed path require `setup.ngs_magnitude_zeropoint`,
 the zero-magnitude photon flux in `photon / (m2 s)` used to derive default
 row magnitudes from the INI detector counts. TIPTOP predicts with photons per
 frame and MASTSEL with photons per second per LO-WFS subaperture.
-E2E-Calibrated converts row magnitudes to photons per frame using its saved
-coma and sensing calibration photometry. HO PSF-Driven uses its fixed INI
+The precomputed path converts row magnitudes to photons per frame using its saved
+coma and sensing calibration photometry. The analytical path uses its fixed INI
 zeropoint for default magnitudes and prediction.
 
 Physical setup values use a `{value, unit}` mapping. Field names remain
@@ -356,7 +356,7 @@ the same simulation-completion and persisted-option validation path.
 
 Atmospheric input note:
 - For TIPTOP and MASTSEL, explicit row `r0` or `seeing` takes precedence over the selected profile's Fried parameter.
-- E2E-Calibrated and HO PSF-Driven use fixed atmospheres. Omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id` for either model. An explicit `setup.atm_wavelength` must match the INI. Both accept `zenith_angle`.
+- The analytical and precomputed paths use fixed atmospheres. Omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id` for either path. An explicit `setup.atm_wavelength` must match the INI. Both accept `zenith_angle`.
 - `r0` is the canonical persisted option in `/options`.
 - `seeing` is accepted as an input alias (table/broadcast), converted to `r0` using `setup.atm_wavelength`, and is not persisted.
 - If both `r0` and `seeing` are provided for one simulation, they must be consistent.

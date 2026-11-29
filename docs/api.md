@@ -496,8 +496,8 @@ is `precision: float32|float64`. If omitted, prediction uses float32.
 AO Predict uses the loaded simulation’s precision for dataset storage. An
 omitted precision field in the saved file represents float32 for new datasets.
 Shared preprocessing, statistics, metadata and PSFs follow the effective
-precision. Diagnostics follow each field's declaration. HO PSF-Driven
-physical diagnostics retain float64 when PSFs use float32. Native simulation
+precision. Diagnostics follow each field's declaration. Physical diagnostics on
+the analytical path retain float64 when PSFs use float32. Native simulation
 arithmetic is separate. Other families keep existing defaults when omitted.
 Analysis reads stored arrays without conversion and does not need the providers.
 
@@ -521,7 +521,7 @@ Dataset initialization defaults to `ee_center="image"`. Loading a `/setup`
 without `ee_center` resolves it to `"peak"`. When checking a config against a
 dataset, an omitted `ee_center` uses the dataset's effective value.
 
-For TIPTOP, MASTSEL and E2E-Calibrated, set
+For TIPTOP, MASTSEL and the precomputed path, set
 `specific_fields["ngs_magnitude_zeropoint"]` to the zero-magnitude photon flux
 in `photon / (m2 s)` for the row magnitude standard. When batch options omit
 NGS inputs, AO Predict uses `[sources_LO] Magnitude` in source order. An INI
@@ -530,9 +530,9 @@ Predict converts using the applicable zeropoint.
 
 At prediction time, TIPTOP converts row magnitudes to photons per frame using
 the LO-WFS subaperture area and frame rate. MASTSEL uses the effective rate per
-subaperture in `photon / s`. E2E-Calibrated converts row magnitudes to photons
+subaperture in `photon / s`. The precomputed path converts row magnitudes to photons
 per frame using the photometry saved with its coma and sensing calibrations.
-HO PSF-Driven uses its fixed INI zeropoint for conversions between
+The analytical path uses its fixed INI zeropoint for conversions between
 magnitudes and detector counts.
 
 ### `OptionsConfig`
@@ -696,7 +696,7 @@ Notes:
 
 Atmospheric input note:
 - For TIPTOP and MASTSEL, each row's explicit Fried parameter or seeing takes precedence over its selected profile's `r0`.
-- For E2E-Calibrated and HO PSF-Driven, omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id`. An explicit `setup.atm_wavelength` must match the fixed atmosphere. All three Hybrid models accept row `zenith_angle`.
+- For the analytical and precomputed paths, omit `setup.atm_profiles` and row `r0`, `seeing` and `atm_profile_id`. An explicit `setup.atm_wavelength` must match the fixed atmosphere. Each Hybrid selector accepts row `zenith_angle`.
 - `r0` is the canonical persisted per-sim atmospheric option.
 - `seeing` is accepted as an input alias and converted to `r0` using `setup.atm_wavelength` before persistence.
 - `seeing` is never persisted in `/options`.
@@ -809,7 +809,7 @@ accepts one, two, or three NGS values; other arities fail before drawing.
 
 ## Hybrid Model Configuration
 
-Select the low-order model with `simulation.name`. Use `hybrid[ho-psf-driven]`, `hybrid[e2e-calibrated]` or `hybrid[mastsel]`. The unqualified `hybrid` selects MASTSEL.
+Select the low-order model with `simulation.name`. Use `hybrid[analytical]`, `hybrid[precomputed]` or `hybrid[mastsel]`. The unqualified `hybrid` selects MASTSEL.
 Supply the library paths in the Hybrid INI.
 Relative library paths use the original INI directory. The dataset stores
 the INI text and its source path.
@@ -821,7 +821,7 @@ from astropy import units as u
 request = aop.InitDatasetRequest(
     dataset_path="hybrid.h5",
     simulation=aop.SimulationConfig(
-        name="hybrid[ho-psf-driven]",
+        name="hybrid[analytical]",
         specific_fields={"config_path": "hybrid.ini", "diagnostics_level": "validation"},
     ),
     setup=aop.SetupConfig(ee_apertures=[50] * u.mas),
@@ -832,7 +832,7 @@ aop.run_simulations_by_state(request.dataset_path)
 ```
 
 This example uses the science wavelength, source coordinates and detector
-photon counts from the supplied HO PSF-Driven INI. Choose `none`,
+photon counts from the supplied analytical INI. Choose `none`,
 `validation` or `debug` for `diagnostics_level`. See the
 [Hybrid adapter reference](reference/simulation/hybrid.md) for field
 allocation and [Hybrid AO PSF](https://github.com/nvnunes/hybrid-ao-psf)
