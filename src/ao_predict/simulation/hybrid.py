@@ -137,7 +137,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
         """Load and validate the prediction libraries and bind the configured model."""
         configuration = self._load_model_configuration(simulation_payload)
-        model = load_model(configuration, dtype=simulation_payload.get(schema.KEY_SIMULATION_PRECISION))
+        model = load_model(configuration)
         model = self._customize_model(model, simulation_payload)
         if not isinstance(model, BaseModel):
             raise TypeError("_customize_model() must return a Hybrid model.")
@@ -154,7 +154,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         """Resolve the selected model's configuration from the saved simulation payload."""
         lo_model = payload[self.KEY_LO_MODEL]
         ini = self._payload_ini(payload, payload[self.KEY_CONFIG_SOURCE_PATH])
-        dtype = payload.get(schema.KEY_SIMULATION_PRECISION)
+        dtype = payload.get(schema.KEY_SIMULATION_PRECISION, "float32")
         return load_model_configuration(lo_model, ini, dtype=dtype)
 
     def _customize_model(self, model: BaseModel, simulation_payload: Mapping[str, Any]) -> BaseModel:

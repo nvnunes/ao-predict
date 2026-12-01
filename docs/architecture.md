@@ -559,8 +559,8 @@ docstrings, follow the shared Python-development guidance.
 ## Simulation Output Precision
 
 `simulation.precision` selects float32 or float64 for shared output calculations
-and storage. `SimulationConfig.dtype` maps to that key. Hybrid loads its model
-at the selected dtype, which defaults to float32.
+and storage. `SimulationConfig.dtype` maps to that key. The Hybrid adapter
+passes the dataset precision to Hybrid AO PSF. An absent key selects float32.
 BaseSimulation binds the setting for preprocessing, PSF measurements and
 result metadata. Diagnostic buffers use each field's declared dtype. HO
 PSF-Driven declares physical diagnostics as float64 at either PSF precision.

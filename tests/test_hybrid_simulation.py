@@ -449,8 +449,17 @@ def test_hybrid_run_requires_a_prepared_request_for_the_row(tmp_path):
         simulation.run(context)
 
 
-def test_hybrid_binds_interpolators_at_dataset_precision(tmp_path: Path) -> None:
+def test_hybrid_binds_interpolators_at_dataset_precision(tmp_path: Path, monkeypatch) -> None:
+    def load_with_float64_default(lo_model, ini, *, dtype=None):
+        return hybrid_ao_psf.load_model_configuration(
+            lo_model, ini, dtype="float64" if dtype is None else dtype,
+        )
+
+    monkeypatch.setattr(
+        "ao_predict.simulation.hybrid.load_model_configuration", load_with_float64_default,
+    )
     payload = _simulation_payload(tmp_path)
+    assert schema.KEY_SIMULATION_PRECISION not in payload
     first = HybridSimulation()
     first.load_simulation_payload(payload)
     assert first._model.ngs_metrics.dtype == np.dtype("float32")

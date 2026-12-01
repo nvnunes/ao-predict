@@ -49,8 +49,8 @@ class SimulationConfig:
         base_path: Optional base directory used by simulations to resolve
             relative paths in ``specific_fields``.
         specific_fields: Additional simulation-specific passthrough fields.
-        dtype: Optional float32/float64 output precision. Omission preserves the
-            engine INI/default resolution; stored as simulation.precision.
+        dtype: Optional float32 or float64 output precision. An explicit value
+            sets simulation.precision. Hybrid uses float32 when it is absent.
     """
 
     name: str
