@@ -138,13 +138,13 @@ def test_batch_declarations_preserve_hybrid_physical_precision(tmp_path, monkeyp
         hybrid_ao_psf.load_model_configuration("mastsel", ini, dtype="float32"),
         lo_model=hybrid_ao_psf.LowOrderModel.ANALYTICAL,
         ngs_psf_file=science,
-        noise_model="numerical",
+        noise_model="sampled",
     )
     sim = HybridSimulation()
     monkeypatch.setattr(sim, "_load_model_configuration", lambda payload: config)
     fields = sim.prepare_diagnostic_fields({"precision": "float32", "diagnostics_level": "debug"})
     assert fields["covariance/ctot"]["dtype"] == "float32"
-    history = fields["ho_psf_driven/displacement_distribution/noise_displacements"]
+    history = fields["analytical/displacement_distribution/noise_displacements"]
     assert history["dtype"] == "float64"
     assert history["shape"] == [2**20, 2]
 
@@ -322,7 +322,7 @@ def test_model_hook_cannot_change_bound_precision(tmp_path):
     ("lo_model", "error"),
     [
         ("unknown", "'unknown' is not a valid LowOrderModel"),
-        ("analytical", "Unsupported HO PSF-Driven"),
+        ("analytical", "Unsupported Analytical"),
     ],
 )
 def test_hybrid_propagates_model_configuration_errors(tmp_path, lo_model, error):

@@ -128,7 +128,7 @@ the nominal LO-WFS subaperture area `(telescope_diameter / n_channels)^2`
 converts it to an effective photon rate. Dividing by LO frame rate gives
 photons per frame for TIPTOP. AO Predict uses the setup zeropoint to
 convert default photon counts to magnitudes for MASTSEL and E2E-Calibrated.
-For HO PSF-Driven it uses the model's configured zeropoint for that conversion.
+For Analytical it uses the model's configured zeropoint for that conversion.
 Hybrid receives active magnitudes and applies its model photometry at prediction.
 Direct Hybrid callers may also supply effective photon rates to MASTSEL.
 The TIPTOP adapter converts magnitudes in AO Predict.
