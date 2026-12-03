@@ -379,7 +379,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         )
 
     def _extract_psfs(self, context: SimulationContext) -> np.ndarray | None:
-        """Extract the Hybrid PSF cube from runtime state.
+        """Extract full-plane-normalized PSFs for storage and statistics.
 
         Args:
             context: Completed simulation context.
@@ -390,7 +390,11 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         Raises:
             ValueError: If Hybrid runtime did not produce a result.
         """
-        return np.asarray(_require_hybrid_result(context).psfs, dtype=self.dtype)
+        result = _require_hybrid_result(context)
+        psfs = np.asarray(result.psfs, dtype=self.dtype)
+        if result.full_flux != 1.0:
+            psfs = psfs / result.full_flux
+        return psfs
 
     def prepare_psfs_for_stats(
         self,
@@ -400,10 +404,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
     ) -> np.ndarray:
         """Validate metric-ready Hybrid PSFs without renormalizing them.
 
-        Hybrid science-HO PSFs are prepared in their source flux convention
-        before interpolation, and finite-FOV Ctot blur can move energy outside
-        the retained image extent. Core-stat preprocessing must therefore not
-        clip-and-sum-normalize the result after runtime blur.
+        PSF extraction supplies pixels in units of full-plane flux.
+        Finite-FOV blur can move energy outside the retained image, so
+        metric preprocessing preserves the resulting pixel values.
         """
         del setup, meta
         psfs_array = np.asarray(psfs)
@@ -550,6 +553,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             raise ValueError("HybridSimulation requires diagnostics at the requested level.")
         used = np.asarray(diagnostics_context.ngs_used, dtype=bool)
         diagnostics = diagnostic_values(upstream, fields=self._diagnostic_fields)
+        full_flux = diagnostics_context.result.full_flux
+        if full_flux != 1.0 and "psfs_ho" in diagnostics:
+            diagnostics["psfs_ho"] = diagnostics["psfs_ho"] / full_flux
         for name, value in diagnostics.items():
             shape = self._diagnostic_fields[name]["shape"]
             if "num_ngs" in shape:

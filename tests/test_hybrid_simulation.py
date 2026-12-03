@@ -1217,8 +1217,9 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
     assert historical.sim(0).psfs.shape == (2, 5, 5)
 
 
-def test_hybrid_stats_preprocessing_receives_psf_metadata_without_source_meta(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("full_flux", [1.0, 4.0])
+def test_hybrid_normalizes_pixels_before_batch_storage_and_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_flux: float
 ) -> None:
     class FakeMavisLO:
         def __init__(self, path2param, parameters_file, verbose=False):
@@ -1230,16 +1231,16 @@ def test_hybrid_stats_preprocessing_receives_psf_metadata_without_source_meta(
             del args, kwargs
             return np.stack([np.eye(2), 4.0 * np.eye(2)])
 
-    observed_meta: list[tuple[str, ...]] = []
+    metric_inputs = []
 
     class ObservingHybrid(HybridSimulation):
         def prepare_psfs_for_stats(self, psfs, setup, meta):
-            observed_meta.append(tuple(sorted(meta)))
+            metric_inputs.append(psfs)
             return super().prepare_psfs_for_stats(psfs, setup, meta)
 
     monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
     sim = ObservingHybrid()
-    sim.load_simulation_payload(_simulation_payload(tmp_path))
+    sim.load_simulation_payload(_simulation_payload(tmp_path, diagnostics_level="debug"))
     sim.load_setup_payload(_setup_payload())
     options = _options()
     sim.prepare_runtime_options([(0, options)])
@@ -1247,13 +1248,20 @@ def test_hybrid_stats_preprocessing_receives_psf_metadata_without_source_meta(
     context.runtime["extra_stat_fields"] = dict(sim.extra_stat_fields)
 
     sim.run(context)
+    upstream = replace(context.runtime[sim.KEY_RUNTIME_RESULT], full_flux=full_flux)
+    context.runtime[sim.KEY_RUNTIME_RESULT] = upstream
     sim.finalize(context)
-    _populate_result_stats(sim, context)
 
-    assert observed_meta == [("pixel_scale", "tel_diameter", "tel_pupil")]
-    assert context.result is not None
-    assert "norm_correction" not in context.result.meta
     assert set(context.result.meta) == {"pixel_scale", "tel_diameter", "tel_pupil"}
+    np.testing.assert_array_equal(context.result.psfs, upstream.psfs / full_flux)
+    np.testing.assert_array_equal(
+        context.result.diagnostics["psfs_ho"],
+        upstream.diagnostics.psfs_ho / full_flux,
+    )
+
+    _populate_result_stats(sim, context)
+    assert len(metric_inputs) == 1
+    np.testing.assert_array_equal(metric_inputs[0], upstream.psfs / full_flux)
 
 
 @pytest.mark.parametrize("non_psd_policy", ["error", "clip"])

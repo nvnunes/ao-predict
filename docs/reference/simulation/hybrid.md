@@ -50,6 +50,10 @@ returns, the runner calls
 additional fields. See Hybrid AO PSF for the correction callback's wavefront
 units and return contract.
 
+AO Predict divides the blurred PSFs by their full-plane flux before
+storing the pixels and measuring statistics. It uses the same scale for
+saved debug science HO images. A denominator of 1.0 skips the division.
+
 AO Predict passes the requested diagnostic level to Hybrid AO PSF and saves
 the fields that Hybrid declares. The full angular covariance is
 `/diagnostics/covariance/ctot`. MASTSEL diagnostics use
