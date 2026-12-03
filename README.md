@@ -99,7 +99,7 @@ request = InitDatasetRequest(
 num_sims = init_dataset(request)
 dataset_path = Path(request.dataset_path)
 
-summary = run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
+summary = run_simulations_by_state(dataset_path, state=SimulationState.PENDING, runtime={})
 status = check_dataset(dataset_path)
 print(num_sims, summary, status.ok, status.issues)
 ```

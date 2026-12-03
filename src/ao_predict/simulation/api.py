@@ -13,6 +13,8 @@ from ao_core.io import schema as result_schema
 
 from ..persistence import SimulationStore
 from .config import (
+    RuntimeSettings,
+    normalize_runtime_settings,
     normalize_setup_config,
     normalize_simulation_config,
     prepare_options_payload_from_arrays,
@@ -334,11 +336,14 @@ def _payload_mismatches(expected: Mapping[str, object], actual: Mapping[str, obj
 
 # Dataset helpers
 
-def _load_dataset(dataset_path: str | Path) -> tuple[SimulationStore, Simulation]:
+def _load_dataset(
+    dataset_path: str | Path, runtime: RuntimeSettings,
+) -> tuple[SimulationStore, Simulation]:
     """Load, validate, and bind simulation/setup from an existing dataset.
 
     Args:
         dataset_path: HDF5 dataset path.
+        runtime: Resolved scheduler and adapter settings.
 
     Returns:
         Tuple ``(store, simulation)`` where simulation has setup loaded.
@@ -349,10 +354,17 @@ def _load_dataset(dataset_path: str | Path) -> tuple[SimulationStore, Simulation
     store = SimulationStore(dataset_path)
     store.validate_schema()
     simulation_payload = store.read_simulation()
-    simulation = create_simulation_from_payload(simulation_payload)
+    simulation = create_simulation_from_payload(simulation_payload, runtime, dataset_path=store.path)
     setup_payload = store.read_setup()
     simulation.load_setup_payload(setup_payload)
     return store, simulation
+
+
+def _complete_runtime(store: SimulationStore, simulation: Simulation, runtime: RuntimeSettings) -> None:
+    if not runtime.specific_fields:
+        return
+    if store.indices_with_state(SimulationState.SUCCEEDED).size == store.num_sims():
+        simulation.complete_runtime()
 
 
 def _collect_dataset_status(dataset_path: str | Path) -> DatasetStatus:
@@ -489,9 +501,10 @@ def run_simulations_by_state(
     *,
     state: SimulationState | int = SimulationState.PENDING,
     indexes: list[int] | None = None,
+    runtime: RuntimeSettings | ConfigMapping,
     verbose: bool = False,
-    num_workers: int = 1,
-    chunk_multiple: int = 10,
+    num_workers: int | None = None,
+    chunk_multiple: int | None = None,
 ) -> RunSummary:
     """Run simulations for a selected source state.
 
@@ -502,10 +515,9 @@ def run_simulations_by_state(
             - ``SimulationState.FAILED``: retry failed simulations
         indexes: Optional subset of 0-based indexes to consider.
         verbose: Print per-simulation failure details.
-        num_workers: Number of worker processes. ``1`` preserves serial
-            execution.
-        chunk_multiple: Number of simulations assigned to each worker chunk
-            when ``num_workers > 1``.
+        runtime: Execution settings. An empty mapping uses default scheduling.
+        num_workers: Optional override of the runtime worker count.
+        chunk_multiple: Optional override of the runtime chunk size.
 
     Returns:
         Runner execution summary.
@@ -513,25 +525,30 @@ def run_simulations_by_state(
     Raises:
         ValueError: If ``state`` is unsupported.
     """
-    store, simulation = _load_dataset(dataset_path)
-    return runner.run_simulations_by_state(
+    runtime = normalize_runtime_settings(
+        runtime, num_workers=num_workers, chunk_multiple=chunk_multiple,
+    )
+    store, simulation = _load_dataset(dataset_path, runtime)
+    summary = runner.run_simulations_by_state(
         store,
         simulation,
-        state=state,
+        state,
+        runtime,
         indexes=indexes,
         verbose=verbose,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
+    _complete_runtime(store, simulation, runtime)
+    return summary
 
 
 def resume_simulations(
     dataset_path: str | Path,
     *,
     expected_request: InitDatasetRequest | None = None,
+    runtime: RuntimeSettings | ConfigMapping,
     verbose: bool = False,
-    num_workers: int = 1,
-    chunk_multiple: int = 10,
+    num_workers: int | None = None,
+    chunk_multiple: int | None = None,
 ) -> RunSummary:
     """Resume a dataset by running pending rows and preexisting failures.
 
@@ -541,10 +558,9 @@ def resume_simulations(
             the existing dataset matches the intended ``/simulation``,
             ``/setup``, and ``/options`` payloads before any rows are run.
         verbose: Print per-simulation failure details.
-        num_workers: Number of worker processes. ``1`` preserves serial
-            execution.
-        chunk_multiple: Number of simulations assigned to each worker chunk
-            when ``num_workers > 1``.
+        runtime: Execution settings. An empty mapping uses default scheduling.
+        num_workers: Optional override of the runtime worker count.
+        chunk_multiple: Optional override of the runtime chunk size.
 
     Returns:
         Combined execution summary for pending rows and rows that were already
@@ -553,25 +569,27 @@ def resume_simulations(
     if expected_request is not None:
         validate_dataset_matches_request(dataset_path, expected_request)
 
-    store, simulation = _load_dataset(dataset_path)
+    runtime = normalize_runtime_settings(
+        runtime, num_workers=num_workers, chunk_multiple=chunk_multiple,
+    )
+    store, simulation = _load_dataset(dataset_path, runtime)
     preexisting_failed = store.failed_indices().astype(int).tolist()
     pending_summary = runner.run_simulations_by_state(
         store,
         simulation,
-        state=SimulationState.PENDING,
+        SimulationState.PENDING,
+        runtime,
         verbose=verbose,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
     failed_summary = runner.run_simulations_by_state(
         store,
         simulation,
-        state=SimulationState.FAILED,
+        SimulationState.FAILED,
+        runtime,
         indexes=preexisting_failed,
         verbose=verbose,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
+    _complete_runtime(store, simulation, runtime)
     return RunSummary(
         attempted=pending_summary.attempted + failed_summary.attempted,
         succeeded=pending_summary.succeeded + failed_summary.succeeded,

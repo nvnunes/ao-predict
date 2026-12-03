@@ -271,12 +271,12 @@ def test_generate_options_direct_reference_and_guarded_resume(tmp_path: Path, mo
         "run_simulations_by_state",
         lambda *args, **kwargs: sim_api.RunSummary(attempted=0, succeeded=0, failed=0),
     )
-    summary = sim_api.resume_simulations(base.dataset_path, expected_request=request)
+    summary = sim_api.resume_simulations(base.dataset_path, runtime={}, expected_request=request)
     assert summary.attempted == 0
 
     changed = replace(request, options=replace(config, seed=24))
     with pytest.raises(sim_api.DatasetConfigMismatchError, match="check its determinism") as error:
-        sim_api.resume_simulations(base.dataset_path, expected_request=changed)
+        sim_api.resume_simulations(base.dataset_path, runtime={}, expected_request=changed)
     assert "/options/ngs_magnitude" in str(error.value)
     assert "/options/ngs_r" in str(error.value)
     sim_api.validate_dataset_matches_request(base.dataset_path, request)
@@ -605,7 +605,7 @@ def test_api_full_pipeline_with_test_simulation(tmp_path: Path):
     num_sims = sim_api.init_dataset(request)
     assert num_sims == 3
 
-    summary = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
+    summary = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.PENDING)
     assert summary.attempted == 3
     assert summary.succeeded == 3
     assert summary.failed == 0
@@ -679,7 +679,7 @@ def test_api_loads_existing_setup_without_ee_center(tmp_path: Path):
     with pytest.raises(sim_api.DatasetConfigMismatchError, match="/setup/ee_center"):
         sim_api.validate_dataset_matches_request(request.dataset_path, explicit_image)
 
-    summary = sim_api.resume_simulations(request.dataset_path, expected_request=request)
+    summary = sim_api.resume_simulations(request.dataset_path, runtime={}, expected_request=request)
     assert summary.succeeded == 3
     with h5py.File(request.dataset_path, "r") as f:
         assert "ee_center" not in f["setup"]
@@ -779,9 +779,9 @@ def test_api_run_and_retry(tmp_path: Path, monkeypatch):
     assert num_sims == 3
 
     sim = FakeSimulation(fail_idx=1)
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
 
-    summary1 = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
+    summary1 = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.PENDING)
     assert summary1.attempted == 3
     assert summary1.succeeded == 2
     assert summary1.failed == 1
@@ -791,7 +791,7 @@ def test_api_run_and_retry(tmp_path: Path, monkeypatch):
     assert status1.num_failed == 1
     assert status1.ok is False
 
-    summary2 = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.FAILED)
+    summary2 = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.FAILED)
     assert summary2.attempted == 1
     assert summary2.succeeded == 1
     assert summary2.failed == 0
@@ -811,9 +811,9 @@ def test_api_resume_retries_only_preexisting_failures(tmp_path: Path, monkeypatc
     store.write_simulation_failure(2)
 
     sim = FakeSimulation(fail_idx=1)
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
 
-    summary = sim_api.resume_simulations(dataset_path, expected_request=request)
+    summary = sim_api.resume_simulations(dataset_path, runtime={}, expected_request=request)
 
     assert summary.attempted == 3
     assert summary.succeeded == 2
@@ -829,9 +829,9 @@ def test_api_run_and_retry_with_indexes(tmp_path: Path, monkeypatch):
     assert num_sims == 3
 
     sim = FakeSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
 
-    summary1 = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.PENDING, indexes=[1])
+    summary1 = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.PENDING, indexes=[1])
     assert summary1.attempted == 1
     assert summary1.succeeded == 1
     assert summary1.failed == 0
@@ -840,7 +840,7 @@ def test_api_run_and_retry_with_indexes(tmp_path: Path, monkeypatch):
     store.write_simulation_failure(0)
     store.write_simulation_failure(2)
 
-    summary2 = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.FAILED, indexes=[2])
+    summary2 = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.FAILED, indexes=[2])
     assert summary2.attempted == 1
     assert summary2.succeeded == 1
     assert summary2.failed == 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import IntEnum
+from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
@@ -232,6 +233,30 @@ class Simulation(ABC):
         the payload. BaseSimulation derives them from the final settings.
         """
         return payload[schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS]
+
+    def configure_runtime(
+        self, settings: Mapping[str, object], *, dataset_path: Path | None = None,
+    ) -> None:
+        """Apply adapter-specific execution settings before loading its payload.
+
+        The default implementation accepts an empty mapping. Adapters may
+        validate and retain settings for subsequent model loading.
+
+        Args:
+            settings: Runtime settings for the selected adapter.
+            dataset_path: Dataset location for execution. Available in the
+                parent process and workers.
+        """
+        if settings:
+            names = ", ".join(sorted(settings))
+            raise ValueError(f"{self.name} does not support runtime settings: {names}.")
+
+    def complete_runtime(self) -> None:
+        """Finish adapter runtime work after every dataset row has succeeded.
+
+        The parent calls this hook after saving the results when the run
+        supplied adapter-specific settings.
+        """
 
     @abstractmethod
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:

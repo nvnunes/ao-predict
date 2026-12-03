@@ -211,7 +211,7 @@ def test_published_generation_example_runs_to_completion(tmp_path: Path) -> None
     dataset = tmp_path / "generated-example.h5"
     request = cli._load_init_request(str(example), str(dataset))
     assert sim_api.init_dataset(request) == 2
-    summary = sim_api.run_simulations_by_state(dataset, state=SimulationState.PENDING, verbose=True)
+    summary = sim_api.run_simulations_by_state(dataset, runtime={}, state=SimulationState.PENDING, verbose=True)
     assert (summary.attempted, summary.succeeded, summary.failed) == (2, 2, 0)
     sim_api.validate_dataset_matches_request(dataset, request)
     assert sim_api.check_dataset(dataset).ok
@@ -365,7 +365,7 @@ def test_direct_simulation_resumes_with_flat_and_nested_diagnostic_specs(tmp_pat
     config["simulation"]["diagnostic_fields"] = flat if nested else tree
     config_yaml.write_text(yaml.safe_dump(config), encoding="utf-8")
     request = cli._load_init_request(str(config_yaml), str(dataset))
-    summary = sim_api.resume_simulations(dataset, expected_request=request)
+    summary = sim_api.resume_simulations(dataset, runtime={}, expected_request=request)
     assert summary.succeeded == 3
     with h5py.File(dataset) as results:
         np.testing.assert_array_equal(results["diagnostics/science/value"], np.ones((3, 3)))
@@ -382,7 +382,7 @@ def test_cli_simulate_init_and_run(tmp_path: Path, monkeypatch):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
 
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path)])
     assert cli.main() == 0
@@ -452,7 +452,7 @@ def test_cli_simulate_retry_failed(tmp_path: Path, monkeypatch, capsys):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation(fail_idx=1)
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
 
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path), "--verbose"])
     assert cli.main() == 0
@@ -472,7 +472,7 @@ def test_cli_simulate_run_with_sims(tmp_path: Path, monkeypatch):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path), "--sims", "2"])
     assert cli.main() == 0
 
@@ -508,8 +508,8 @@ def test_cli_simulate_run_passes_parallel_controls(monkeypatch, tmp_path: Path):
     assert cli.main() == 0
     assert observed["dataset"] == str(dataset_path)
     assert observed["state"] == SimulationState.PENDING
-    assert observed["num_workers"] == 3
-    assert observed["chunk_multiple"] == 2
+    assert observed["runtime"].num_workers == 3
+    assert observed["runtime"].chunk_multiple == 2
 
 
 def test_cli_simulate_retry_with_sims(tmp_path: Path, monkeypatch):
@@ -521,7 +521,7 @@ def test_cli_simulate_retry_with_sims(tmp_path: Path, monkeypatch):
     store.write_simulation_failure(2)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "retry", str(dataset_path), "--sims", "2"])
     assert cli.main() == 0
 
@@ -557,8 +557,8 @@ def test_cli_simulate_retry_passes_parallel_controls(monkeypatch, tmp_path: Path
     assert cli.main() == 0
     assert observed["dataset"] == str(dataset_path)
     assert observed["state"] == SimulationState.FAILED
-    assert observed["num_workers"] == 4
-    assert observed["chunk_multiple"] == 3
+    assert observed["runtime"].num_workers == 4
+    assert observed["runtime"].chunk_multiple == 3
 
 
 def test_cli_simulate_resume_retries_only_preexisting_failures(tmp_path: Path, monkeypatch):
@@ -568,7 +568,7 @@ def test_cli_simulate_resume_retries_only_preexisting_failures(tmp_path: Path, m
     store.write_simulation_failure(2)
 
     sim = TiptopSimulation(fail_idx=1)
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -614,8 +614,46 @@ def test_cli_simulate_resume_passes_parallel_controls(monkeypatch, tmp_path: Pat
 
     assert cli.main() == 0
     assert observed["dataset"] == str(dataset_path)
-    assert observed["num_workers"] == 5
-    assert observed["chunk_multiple"] == 2
+    assert observed["runtime"].num_workers == 5
+    assert observed["runtime"].chunk_multiple == 2
+
+
+@pytest.mark.parametrize("command", ["run", "retry", "resume"])
+def test_cli_reads_runtime_from_dataset_yaml(command, tmp_path, monkeypatch):
+    dataset_path, config_yaml = _prepare_cli_paths(tmp_path)
+    with config_yaml.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "\nruntime:\n  num_workers: 4\n  chunk_multiple: 3\n"
+            "  cache:\n    ram_bytes: 1000\n"
+        )
+    _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
+    assert "runtime" not in sim_api.SimulationStore(dataset_path).read_simulation()
+
+    observed = {}
+    load_yaml = cli._load_yaml
+    reads = []
+
+    def read_yaml(path):
+        reads.append(path)
+        return load_yaml(path)
+
+    def execute(dataset, **kwargs):
+        observed.update(kwargs)
+        return sim_api.RunSummary(attempted=0, succeeded=0, failed=0)
+
+    monkeypatch.setattr(cli, "_load_yaml", read_yaml)
+    monkeypatch.setattr(cli, "resume_simulations", execute)
+    monkeypatch.setattr(cli, "run_simulations_by_state", execute)
+    monkeypatch.setattr(sys, "argv", [
+        "ao-predict", "simulate", command, str(dataset_path),
+        "--config", str(config_yaml), "--threads", "2",
+    ])
+
+    assert cli.main() == 0
+    assert reads == [str(config_yaml)]
+    assert observed["runtime"] == sim_api.RuntimeSettings(
+        num_workers=2, chunk_multiple=3, specific_fields={"cache": {"ram_bytes": 1000}},
+    )
 
 
 def test_cli_simulate_reset(tmp_path: Path, monkeypatch):
@@ -623,7 +661,7 @@ def test_cli_simulate_reset(tmp_path: Path, monkeypatch):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path)])
     assert cli.main() == 0
 
@@ -641,7 +679,7 @@ def test_cli_simulate_reset_with_sims(tmp_path: Path, monkeypatch):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path)])
     assert cli.main() == 0
 
@@ -664,7 +702,7 @@ def test_cli_check_passes_when_complete(tmp_path: Path, monkeypatch):
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path)])
     assert cli.main() == 0
 
@@ -677,7 +715,7 @@ def test_cli_check_with_config_passes_when_complete_and_matching(tmp_path: Path,
     _cli_init_dataset(monkeypatch, config_yaml, dataset_path)
 
     sim = TiptopSimulation()
-    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload: sim)
+    monkeypatch.setattr(sim_api, "create_simulation_from_payload", lambda _payload, _runtime, *, dataset_path: sim)
     monkeypatch.setattr(sys, "argv", ["ao-predict", "simulate", "run", str(dataset_path)])
     assert cli.main() == 0
 
@@ -737,7 +775,8 @@ def test_cli_load_config_normalizes_key_case(tmp_path: Path):
         encoding="utf-8",
     )
 
-    simulation_cfg, setup_cfg, options_cfg = cli._load_config(str(cfg_path))
+    simulation_cfg, setup_cfg, options_cfg, runtime = cli._load_config(str(cfg_path))
+    assert runtime == {}
     assert "name" in simulation_cfg and "config_path" in simulation_cfg
     assert "ee_apertures" in setup_cfg and "ngs_magnitude_zeropoint" in setup_cfg
     assert options_cfg["columns"] == ["wavelength", "zenith_angle"]

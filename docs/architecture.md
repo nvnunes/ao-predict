@@ -440,6 +440,21 @@ restoring it.
 If a module has a strong lifecycle or execution flow, prefer method order that
 follows that lifecycle.
 
+### Runtime Settings
+
+`RuntimeSettings` travels separately from the simulation, setup and
+options payloads. The runner uses the worker count and chunk size and
+distributes the settings when workers reconstruct the simulation.
+After validating the saved simulation payload and before binding it, the
+loader calls `Simulation.configure_runtime()` with the adapter-specific
+fields and dataset path. This applies in the parent and each worker. The
+selected adapter owns validation. Hybrid uses the dataset path to derive
+a managed cache directory when requested, then supplies the cache when
+it loads the model. For runs with adapter-specific settings, the parent
+calls `Simulation.complete_runtime()` after all rows succeed and their
+results are saved. When automatic cache cleanup is enabled, the Hybrid
+adapter calls AO Core's `DiskCache.clear_disk_cache()` from this hook.
+
 ### Hybrid Adapter Boundary
 
 `HybridSimulation` is AO Predict's public Hybrid dataset adapter and defines

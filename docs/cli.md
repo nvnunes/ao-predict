@@ -59,7 +59,7 @@ precision fails ordinary configuration matching.
 Run all pending simulations.
 
 ```bash
-ao-predict simulate run <dataset> [--verbose] [--sims 2,5,8] [--threads 4] [--chunks 10]
+ao-predict simulate run <dataset> [--config <config_yaml>] [--verbose] [--sims 2,5,8] [--threads 4] [--chunks 10]
 ```
 
 Behavior:
@@ -80,7 +80,7 @@ Output:
 Retry failed simulations only.
 
 ```bash
-ao-predict simulate retry <dataset> [--verbose] [--sims 2,5,8] [--threads 4] [--chunks 10]
+ao-predict simulate retry <dataset> [--config <config_yaml>] [--verbose] [--sims 2,5,8] [--threads 4] [--chunks 10]
 ```
 
 Behavior:
@@ -121,6 +121,47 @@ Behavior:
 
 Output:
 - `Resume summary: attempted=<N> succeeded=<S> failed=<F>`
+
+## Runtime settings
+
+`simulate run`, `retry` and `resume` accept `--config` with the dataset
+YAML. Supply the complete configuration that matches the saved
+`simulation`, `setup` and `options`. If `simulate init --precision`
+overrode the YAML, set `simulation.precision` to the effective dataset
+precision. The optional `runtime` section controls execution.
+`--threads` and `--chunks` override `num_workers` and `chunk_multiple`.
+The defaults are one worker and ten rows per parallel chunk.
+
+```yaml
+runtime:
+  num_workers: 2
+  chunk_multiple: 10
+  cache:
+    ram_bytes: 0
+    disk_bytes: 20000000000
+    clear_on_success: true
+```
+
+Analytical and Precomputed Hybrid simulations accept `cache`.
+`ram_bytes` is per worker and defaults to 4 GB when caching is enabled.
+Set `disk_bytes` to enable a shared disk cache on POSIX. Eligible
+preparations reach disk when evicted from RAM or when larger than the
+RAM budget. The example sets `ram_bytes: 0` for disk-only retention.
+
+By default, AO Predict derives the directory from the resolved dataset
+path, under `/private/tmp` on macOS or the system temporary directory on
+other POSIX systems. Later runs of the same dataset can reuse that
+directory. Use owner-controlled storage with trusted files and give
+concurrent workers sharing the directory the same disk budget. The
+budget can change between runs. [AO Core disk cache guide](https://github.com/nvnunes/ao-core/blob/main/docs/scientific-models.md#sharing-preparations-across-workers)
+
+`clear_on_success: true` removes the automatically created cache after
+every row in the dataset has succeeded. The default is `false`. The cache
+is retained while any row is pending or failed. AO Predict rejects a symlink
+at the managed cache path when automatic cleanup is enabled. Both
+`clear_on_success: true` and an explicit `disk_path` require `disk_bytes`. An explicit path selects
+a caller-owned cache and is mutually exclusive with automatic cleanup.
+Relative explicit paths resolve from the command's working directory.
 
 ## `simulate check`
 

@@ -40,6 +40,7 @@ from .simulation.api import (
     DatasetValidationError,
     InitDatasetRequest,
     OptionsConfig,
+    RuntimeSettings,
     SetupConfig,
     SimulationConfig,
     TableOptionsConfig,
@@ -100,6 +101,7 @@ __all__ = [  # noqa: RUF022
     # Simulation execution
     "SimulationState",
     "RunSummary",
+    "RuntimeSettings",
     "run_simulations_by_state",
     "resume_simulations",
     "reset_simulations",

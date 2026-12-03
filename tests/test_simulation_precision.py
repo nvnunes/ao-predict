@@ -69,13 +69,13 @@ def test_hybrid_precision_execute_resume_and_analysis(tmp_path, monkeypatch, req
     assert store.read_simulation().get("precision", "float32") == np.dtype(dtype).name
     assert (
         run_simulations_by_state(
-            request.dataset_path, indexes=[0], num_workers=1
+            request.dataset_path, runtime={}, indexes=[0], num_workers=1
         ).succeeded
         == 1
     )
     assert (
         run_simulations_by_state(
-            request.dataset_path, indexes=[1], num_workers=1
+            request.dataset_path, runtime={}, indexes=[1], num_workers=1
         ).succeeded
         == 1
     )

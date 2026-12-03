@@ -949,7 +949,7 @@ def test_load_analysis_dataset_reads_dataset_built_via_init_and_run_pipeline(tmp
     num_sims = sim_api.init_dataset(request)
     assert num_sims == 3
 
-    summary = sim_api.run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
+    summary = sim_api.run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.PENDING)
     assert summary.attempted == 3
     assert summary.succeeded == 3
     assert summary.failed == 0

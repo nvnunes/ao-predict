@@ -15,7 +15,7 @@ from astropy import units as u
 
 from . import __version__
 from .simulation import schema
-from .simulation.config import normalize_table_options_config
+from .simulation.config import RuntimeSettings, normalize_runtime_settings, normalize_table_options_config
 from .simulation import SimulationState
 from .simulation.api import (
     DatasetConfigMismatchError,
@@ -159,15 +159,10 @@ def _prepare_options_config(options_cfg: dict[str, Any], config_dir: Path) -> di
     return normalized
 
 
-def _load_config(config_yaml: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Load and normalize ``simulation/setup/options`` from a YAML config file.
-
-    Args:
-        config_yaml: YAML configuration path.
-
-    Returns:
-        Tuple ``(simulation_cfg, setup_cfg, options_cfg)``.
-    """
+def _load_config(
+    config_yaml: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Read simulation, setup, options and runtime sections from one YAML file."""
     def _as_mapping(value: Any, label: str) -> dict[str, Any]:
         if value is None:
             return {}
@@ -183,7 +178,8 @@ def _load_config(config_yaml: str) -> tuple[dict[str, Any], dict[str, Any], dict
     setup_cfg = _as_mapping(cfg.get(schema.KEY_SETUP_SECTION), schema.KEY_SETUP_SECTION)
     raw_options_cfg = _as_mapping(cfg.get(schema.KEY_OPTION_SECTION), schema.KEY_OPTION_SECTION)
     options_cfg = _prepare_options_config(raw_options_cfg, config_dir)
-    return simulation_cfg, setup_cfg, options_cfg
+    runtime_cfg = _as_mapping(cfg.get("runtime"), "runtime")
+    return simulation_cfg, setup_cfg, options_cfg, runtime_cfg
 
 
 def _load_init_request(
@@ -194,8 +190,24 @@ def _load_init_request(
     save_psfs: bool = False,
     precision: str | None = None,
 ) -> InitDatasetRequest:
-    """Load a CLI config into an initialization request."""
-    simulation_cfg, setup_cfg, options_cfg = _load_config(config_yaml)
+    """Load the three dataset sections of the YAML as an initialization request."""
+    simulation, setup, options, _ = _load_config(config_yaml)
+    return _build_init_request(
+        dataset_path, simulation, setup, options,
+        overwrite=overwrite, save_psfs=save_psfs, precision=precision,
+    )
+
+
+def _build_init_request(
+    dataset_path: str,
+    simulation_cfg: dict[str, Any],
+    setup_cfg: dict[str, Any],
+    options_cfg: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    save_psfs: bool = False,
+    precision: str | None = None,
+) -> InitDatasetRequest:
     if precision is not None:
         simulation_cfg[schema.KEY_SIMULATION_PRECISION] = precision
     if schema.KEY_CFG_OPTION_GENERATE in options_cfg:
@@ -265,6 +277,23 @@ def _resolve_selected_indexes(args: argparse.Namespace) -> list[int] | None:
     return None
 
 
+def _load_execution_config(
+    args: argparse.Namespace,
+) -> tuple[InitDatasetRequest | None, RuntimeSettings]:
+    expected_request = None
+    runtime_cfg = {}
+    if args.config is not None:
+        simulation, setup, options, runtime_cfg = _load_config(args.config)
+        expected_request = _build_init_request(args.dataset, simulation, setup, options)
+
+    runtime = normalize_runtime_settings(
+        runtime_cfg,
+        num_workers=args.threads,
+        chunk_multiple=args.chunks,
+    )
+    return expected_request, runtime
+
+
 # Command handlers
 
 def _handle_simulate_init(args: argparse.Namespace) -> int:
@@ -292,13 +321,15 @@ def _handle_simulate_init(args: argparse.Namespace) -> int:
 def _handle_simulate_run(args: argparse.Namespace) -> int:
     """Handle ``ao-predict simulate run`` command."""
     indexes = _resolve_selected_indexes(args)
+    expected_request, runtime = _load_execution_config(args)
+    if expected_request is not None:
+        validate_dataset_matches_request(args.dataset, expected_request)
     summary = run_simulations_by_state(
         args.dataset,
         state=SimulationState.PENDING,
+        runtime=runtime,
         verbose=bool(args.verbose),
         indexes=indexes,
-        num_workers=int(args.threads),
-        chunk_multiple=int(args.chunks),
     )
 
     print(
@@ -311,13 +342,15 @@ def _handle_simulate_run(args: argparse.Namespace) -> int:
 def _handle_simulate_retry(args: argparse.Namespace) -> int:
     """Handle ``ao-predict simulate retry`` command."""
     indexes = _resolve_selected_indexes(args)
+    expected_request, runtime = _load_execution_config(args)
+    if expected_request is not None:
+        validate_dataset_matches_request(args.dataset, expected_request)
     summary = run_simulations_by_state(
         args.dataset,
         state=SimulationState.FAILED,
+        runtime=runtime,
         verbose=bool(args.verbose),
         indexes=indexes,
-        num_workers=int(args.threads),
-        chunk_multiple=int(args.chunks),
     )
 
     print(
@@ -329,16 +362,12 @@ def _handle_simulate_retry(args: argparse.Namespace) -> int:
 
 def _handle_simulate_resume(args: argparse.Namespace) -> int:
     """Handle ``ao-predict simulate resume`` command."""
-    expected_request = None
-    if args.config is not None:
-        expected_request = _load_init_request(args.config, args.dataset)
-
+    expected_request, runtime = _load_execution_config(args)
     summary = resume_simulations(
         args.dataset,
         expected_request=expected_request,
+        runtime=runtime,
         verbose=bool(args.verbose),
-        num_workers=int(args.threads),
-        chunk_multiple=int(args.chunks),
     )
 
     print(
@@ -416,25 +445,18 @@ def _build_parser() -> argparse.ArgumentParser:
     simulate_run_parser = simulate_subparsers.add_parser("run", help=simulate_command_help["run"])
     simulate_run_parser.add_argument("dataset", help="dataset HDF5 path")
     simulate_run_parser.add_argument("--sims", help="optional comma-separated simulation numbers to run (1-based)")
-    simulate_run_parser.add_argument("--threads", type=int, default=1, help="number of parallel joblib workers")
-    simulate_run_parser.add_argument("--chunks", type=int, default=10, help="simulations assigned to each worker chunk")
-    simulate_run_parser.add_argument("--verbose", action="store_true", help="print failure messages for failed simulations")
+    _add_execution_args(simulate_run_parser)
 
     simulate_command_help["retry"] = "retry all failed simulations"
     simulate_retry_parser = simulate_subparsers.add_parser("retry", help=simulate_command_help["retry"])
     simulate_retry_parser.add_argument("dataset", help="dataset HDF5 path")
     simulate_retry_parser.add_argument("--sims", help="optional comma-separated simulation numbers to retry (1-based)")
-    simulate_retry_parser.add_argument("--threads", type=int, default=1, help="number of parallel joblib workers")
-    simulate_retry_parser.add_argument("--chunks", type=int, default=10, help="simulations assigned to each worker chunk")
-    simulate_retry_parser.add_argument("--verbose", action="store_true", help="print failure messages for failed simulations")
+    _add_execution_args(simulate_retry_parser)
 
     simulate_command_help["resume"] = "run pending simulations and preexisting failures"
     simulate_resume_parser = simulate_subparsers.add_parser("resume", help=simulate_command_help["resume"])
     simulate_resume_parser.add_argument("dataset", help="dataset HDF5 path")
-    simulate_resume_parser.add_argument("--config", help="optional initialization config YAML expected to match the dataset")
-    simulate_resume_parser.add_argument("--threads", type=int, default=1, help="number of parallel joblib workers")
-    simulate_resume_parser.add_argument("--chunks", type=int, default=10, help="simulations assigned to each worker chunk")
-    simulate_resume_parser.add_argument("--verbose", action="store_true", help="print failure messages for failed simulations")
+    _add_execution_args(simulate_resume_parser)
 
     simulate_command_help["reset"] = "reset all simulations to pending state"
     simulate_reset_parser = simulate_subparsers.add_parser("reset", help=simulate_command_help["reset"])
@@ -454,6 +476,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 # CLI entry point
+
+def _add_execution_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", help="optional dataset config YAML with runtime settings")
+    parser.add_argument("--threads", type=int, help="override the number of worker processes")
+    parser.add_argument("--chunks", type=int, help="override the number of simulations per worker chunk")
+    parser.add_argument("--verbose", action="store_true", help="print failure messages for failed simulations")
+
 
 def main() -> int:
     """CLI entry point.

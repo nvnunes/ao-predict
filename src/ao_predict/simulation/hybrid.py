@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from sys import platform
+from tempfile import gettempdir
 from typing import Any
 
 import numpy as np
+from ao_core.models import DiskCache, RamCache
 from ao_core.models.config import AtmosphereConfig, TelescopeConfig
 from astropy import units as u
 from hybrid_ao_psf import (
@@ -15,6 +21,7 @@ from hybrid_ao_psf import (
     HybridConfiguration,
     HybridRequest,
     HybridResult,
+    LowOrderModel,
     diagnostic_values,
     load_model,
     load_model_configuration,
@@ -54,6 +61,64 @@ class HybridDiagnosticsContext:
     ngs_used: np.ndarray
 
 
+def _dataset_cache_path(dataset_path: Path) -> Path:
+    digest = sha256(os.fsencode(dataset_path.resolve())).hexdigest()
+    temp_root = Path("/private/tmp") if platform == "darwin" else Path(gettempdir())
+    user_prefix = f"{os.getuid()}-" if os.name == "posix" else ""
+    return temp_root / f"ao-predict-cache-{user_prefix}{digest}"
+
+
+@dataclass(frozen=True)
+class _CacheSettings:
+    ram_bytes: int | None
+    disk_bytes: int | None
+    disk_path: str | Path | None
+    clear_on_success: bool
+
+    @classmethod
+    def from_mapping(cls, values: object, dataset_path: Path | None) -> _CacheSettings:
+        if not isinstance(values, Mapping):
+            raise TypeError("runtime.cache must be a mapping.")
+        unknown = values.keys() - {"ram_bytes", "disk_bytes", "disk_path", "clear_on_success"}
+        if unknown:
+            names = ", ".join(sorted(unknown))
+            raise ValueError(f"Unknown runtime.cache settings: {names}.")
+        ram_bytes = values.get("ram_bytes")
+        disk_bytes = values.get("disk_bytes")
+        disk_path = values.get("disk_path")
+        if ram_bytes is not None and (type(ram_bytes) is not int or ram_bytes < 0):
+            raise ValueError("runtime.cache.ram_bytes must be a nonnegative integer.")
+        if disk_bytes is not None and (type(disk_bytes) is not int or disk_bytes < 1):
+            raise ValueError("runtime.cache.disk_bytes must be a positive integer.")
+        if disk_path is not None and (not isinstance(disk_path, (str, Path)) or disk_path == ""):
+            raise TypeError("runtime.cache.disk_path must be a nonempty path.")
+        clear_on_success = values.get("clear_on_success", False)
+        if not isinstance(clear_on_success, bool):
+            raise TypeError("runtime.cache.clear_on_success must be a boolean.")
+        if clear_on_success and (disk_path is not None or disk_bytes is None):
+            raise ValueError("runtime.cache.clear_on_success requires disk_bytes and an omitted disk_path.")
+        if disk_path is not None and disk_bytes is None:
+            raise ValueError("runtime.cache.disk_path requires disk_bytes.")
+
+        if disk_bytes is not None and disk_path is None:
+            if dataset_path is None:
+                raise ValueError("An automatic disk cache requires the dataset path.")
+            disk_path = _dataset_cache_path(dataset_path)
+        return cls(ram_bytes, disk_bytes, disk_path, clear_on_success)
+
+    def create_cache(self) -> RamCache:
+        ram_options = {} if self.ram_bytes is None else {"max_bytes": self.ram_bytes}
+        if self.disk_path is not None and self.disk_bytes is not None:
+            path = Path(self.disk_path)
+            if self.clear_on_success and path.is_symlink():
+                raise ValueError(f"Automatic cache cleanup requires a real directory at {path}.")
+            cache = DiskCache(path=path, max_disk_bytes=self.disk_bytes, **ram_options)
+            if self.clear_on_success and cache.directory != path.parent.resolve() / path.name:
+                raise ValueError(f"Automatic cache cleanup requires a real directory at {path}.")
+            return cache
+        return RamCache(**ram_options)
+
+
 class HybridSimulation(TiptopConfigBackedSimulation):
     """AO Predict adapter over the standalone Hybrid AO PSF engine.
 
@@ -89,6 +154,8 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         """Initialize unbound Hybrid simulation state."""
         super().__init__()
         self._model: BaseModel | None = None
+        self._cache_settings: _CacheSettings | None = None
+        self._disk_cache_to_clear: DiskCache | None = None
         self._prepared_requests: dict[int, HybridRequest] | None = None
         self._diagnostic_fields = {}
 
@@ -138,10 +205,34 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         if configuration.prediction_inputs_checksum() != expected:
             raise ValueError("Hybrid prediction inputs have changed since dataset preparation.")
 
+    def configure_runtime(
+        self, settings: Mapping[str, object], *, dataset_path: Path | None = None,
+    ) -> None:
+        """Resolve cache settings for the dataset before loading the model."""
+        options = dict(settings)
+        cache_settings = None
+        if "cache" in options:
+            cache_settings = _CacheSettings.from_mapping(options.pop("cache"), dataset_path)
+        super().configure_runtime(options, dataset_path=dataset_path)
+        self._cache_settings = cache_settings
+
+    def complete_runtime(self) -> None:
+        """Remove the managed disk cache after successful dataset completion."""
+        if self._disk_cache_to_clear is not None:
+            self._disk_cache_to_clear.clear_disk_cache()
+
     def load_simulation_payload(self, simulation_payload: Mapping[str, Any]) -> None:
         """Load and validate the prediction libraries and bind the configured model."""
         configuration = self._load_model_configuration(simulation_payload)
-        model = load_model(configuration)
+        cache = None
+        disk_cache_to_clear = None
+        if self._cache_settings is not None:
+            if configuration.lo_model is LowOrderModel.MASTSEL:
+                raise ValueError("runtime.cache requires Analytical or Precomputed Hybrid LO.")
+            cache = self._cache_settings.create_cache()
+            if self._cache_settings.clear_on_success and isinstance(cache, DiskCache):
+                disk_cache_to_clear = cache
+        model = load_model(configuration, cache=cache)
         model = self._customize_model(model, simulation_payload)
         if not isinstance(model, BaseModel):
             raise TypeError("_customize_model() must return a Hybrid model.")
@@ -151,6 +242,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         fields = _normalize_diagnostic_field_specs(simulation_payload.get(schema.KEY_SIMULATION_DIAGNOSTIC_FIELDS, {}))
         super().load_simulation_payload(simulation_payload)
         self._model = model
+        self._disk_cache_to_clear = disk_cache_to_clear
         self._prepared_requests = None
         self._diagnostic_fields = fields
 

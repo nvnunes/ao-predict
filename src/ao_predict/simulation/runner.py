@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import importlib
+from pathlib import Path
 from typing import Any, Type
 from uuid import UUID, uuid4
 
@@ -16,7 +17,12 @@ from ao_core.stats import PsfMetadata, compute_psf_stats
 from .._units import quantity_value, unit_string
 from ..persistence import SimulationStore
 from . import schema
-from .config import _split_simulation_name, add_runtime_derived_options
+from .config import (
+    RuntimeSettings,
+    _split_simulation_name,
+    add_runtime_derived_options,
+    normalize_runtime_settings,
+)
 from .validation import (
     resolve_simulation_payload_for_load,
     upgrade_setup_peak_method,
@@ -194,11 +200,18 @@ def create_simulation_from_config(simulation_cfg: Mapping[str, Any]) -> tuple[Si
     return simulation, simulation_payload
 
 
-def create_simulation_from_payload(simulation_payload: Mapping[str, Any]) -> Simulation:
+def create_simulation_from_payload(
+    simulation_payload: Mapping[str, Any],
+    runtime: RuntimeSettings | None = None,
+    *,
+    dataset_path: Path | None = None,
+) -> Simulation:
     """Create and initialize a simulation from persisted ``/simulation``.
 
     Args:
         simulation_payload: Persisted ``/simulation`` payload.
+        runtime: Settings for an execution pass. An omitted value uses defaults.
+        dataset_path: Dataset location available to the adapter at runtime.
 
     Returns:
         Instantiated simulation loaded with payload state.
@@ -220,6 +233,9 @@ def create_simulation_from_payload(simulation_payload: Mapping[str, Any]) -> Sim
         expected_ngs_mag_standard=simulation.ngs_mag_standard,
     )
     simulation.validate_simulation_payload(simulation_payload)
+    simulation.configure_runtime(
+        runtime.specific_fields if runtime is not None else {}, dataset_path=dataset_path,
+    )
     simulation.load_simulation_payload(simulation_payload)
     return simulation
 
@@ -297,17 +313,6 @@ def _read_runtime_option_row(store: SimulationStore, index: int) -> dict[str, An
 
 
 # Execution internals
-
-
-def _validate_parallel_options(num_workers: int, chunk_multiple: int) -> tuple[int, int]:
-    """Validate and normalize runner parallelism controls."""
-    num_workers = int(num_workers)
-    chunk_multiple = int(chunk_multiple)
-    if num_workers < 1:
-        raise ValueError("num_workers must be >= 1.")
-    if chunk_multiple < 1:
-        raise ValueError("chunk_multiple must be >= 1.")
-    return num_workers, chunk_multiple
 
 
 def _filter_execution_indices(
@@ -515,11 +520,12 @@ def _run_simulations_serial(
     store: SimulationStore,
     simulation: Simulation,
     indices: np.ndarray,
+    runtime: RuntimeSettings,
     *,
     allow_from_failed: bool,
     verbose: bool,
 ) -> RunSummary:
-    """Execute simulations serially and persist each outcome immediately."""
+    """Execute rows on the simulation already bound to this run's settings."""
     attempted = 0
     succeeded = 0
     failed = 0
@@ -552,9 +558,11 @@ _worker_simulation: tuple[UUID, Simulation] | None = None
 
 def _run_worker_chunk(
     run_id: UUID,
+    dataset_path: Path,
     simulation_payload: Mapping[str, Any],
     setup_payload: Mapping[str, Any],
     work_items: tuple[tuple[int, dict[str, Any]], ...],
+    runtime: RuntimeSettings,
     *,
     verbose: bool,
 ) -> list[_RunOutcome]:
@@ -562,9 +570,11 @@ def _run_worker_chunk(
 
     Args:
         run_id: Identifier shared by all chunks in this execution pass.
+        dataset_path: Dataset location for runtime settings.
         simulation_payload: Persisted ``/simulation`` mapping.
         setup_payload: Persisted ``/setup`` mapping.
         work_items: Ordered ``(index, options)`` pairs assigned to this worker.
+        runtime: Settings used to load the worker-local simulation.
         verbose: Whether failure messages should be included in outcomes.
 
     Returns:
@@ -577,7 +587,7 @@ def _run_worker_chunk(
     else:
         _worker_simulation = None
         try:
-            simulation = create_simulation_from_payload(simulation_payload)
+            simulation = create_simulation_from_payload(simulation_payload, runtime, dataset_path=dataset_path)
             simulation.load_setup_payload(setup_payload)
             simulation.warmup_worker()
         except Exception as exc:
@@ -611,11 +621,10 @@ def _chunk_work_items(
 def _run_simulations_parallel(
     store: SimulationStore,
     indices: np.ndarray,
+    runtime: RuntimeSettings,
     *,
     allow_from_failed: bool,
     verbose: bool,
-    num_workers: int,
-    chunk_multiple: int,
 ) -> RunSummary:
     """Execute simulations in joblib workers and persist outcomes in parent."""
     attempted = 0
@@ -626,26 +635,28 @@ def _run_simulations_parallel(
     setup_payload = store.read_setup()
     run_id = uuid4()
     parallel_pool = Parallel(
-        n_jobs=num_workers,
+        n_jobs=runtime.num_workers,
         backend="loky",
         idle_worker_timeout=None,
     )
 
     num_indices = int(indices.shape[0])
-    outer_chunk_size = min(num_indices, num_workers * chunk_multiple)
+    outer_chunk_size = min(num_indices, runtime.num_workers * runtime.chunk_multiple)
     for start in range(0, num_indices, outer_chunk_size):
         outer_indices = indices[start : start + outer_chunk_size]
         work_items = [
             (int(index), _read_runtime_option_row(store, int(index)))
             for index in outer_indices
         ]
-        worker_chunks = _chunk_work_items(work_items, chunk_multiple=chunk_multiple)
+        worker_chunks = _chunk_work_items(work_items, chunk_multiple=runtime.chunk_multiple)
         chunk_results = parallel_pool(
             delayed(_run_worker_chunk)(
                 run_id,
+                store.path,
                 simulation_payload,
                 setup_payload,
                 chunk,
+                runtime,
                 verbose=verbose,
             )
             for chunk in worker_chunks
@@ -670,11 +681,10 @@ def _run_simulations_for_indices(
     store: SimulationStore,
     simulation: Simulation,
     indices: np.ndarray,
+    runtime: RuntimeSettings,
     *,
     allow_from_failed: bool,
     verbose: bool,
-    num_workers: int,
-    chunk_multiple: int,
 ) -> RunSummary:
     """Execute simulations for a fixed index set and persist outcomes.
 
@@ -688,20 +698,19 @@ def _run_simulations_for_indices(
         indices: Simulation indexes to run.
         allow_from_failed: Whether store writes may transition from ``FAILED``.
         verbose: If ``True``, print failure details.
-        num_workers: Number of worker processes. ``1`` executes serially.
-        chunk_multiple: Number of simulations assigned to each worker chunk.
+        runtime: Resolved scheduler and adapter settings for the execution pass.
 
     Returns:
         Summary counters for attempted/succeeded/failed simulations.
     """
-    num_workers, chunk_multiple = _validate_parallel_options(num_workers, chunk_multiple)
     if indices.shape[0] == 0:
         return RunSummary(attempted=0, succeeded=0, failed=0)
-    if num_workers == 1:
+    if runtime.num_workers == 1:
         return _run_simulations_serial(
             store,
             simulation,
             indices,
+            runtime,
             allow_from_failed=allow_from_failed,
             verbose=verbose,
         )
@@ -709,10 +718,9 @@ def _run_simulations_for_indices(
     return _run_simulations_parallel(
         store,
         indices,
+        runtime,
         allow_from_failed=allow_from_failed,
         verbose=verbose,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
 
 
@@ -722,11 +730,10 @@ def run_simulations_by_state(
     store: SimulationStore,
     simulation: Simulation,
     state: SimulationState | int,
+    runtime: RuntimeSettings,
     *,
     indexes: list[int] | None = None,
     verbose: bool = False,
-    num_workers: int = 1,
-    chunk_multiple: int = 10,
 ) -> RunSummary:
     """Run simulations from a selected source state.
 
@@ -742,10 +749,7 @@ def run_simulations_by_state(
             ``SimulationState.FAILED``.
         indexes: Optional subset of simulation indexes to run.
         verbose: If ``True``, print failure messages.
-        num_workers: Number of worker processes. ``1`` preserves serial
-            execution.
-        chunk_multiple: Number of simulations assigned to each worker chunk
-            when ``num_workers > 1``.
+        runtime: Resolved scheduler and adapter settings.
 
     Returns:
         Execution counters for attempted/succeeded/failed simulations.
@@ -764,7 +768,6 @@ def run_simulations_by_state(
             "run_simulations_by_state(..., state, ...) supports only "
             "SimulationState.PENDING or SimulationState.FAILED."
         )
-    num_workers, chunk_multiple = _validate_parallel_options(num_workers, chunk_multiple)
 
     candidate_indices = _filter_execution_indices(store, store.indices_with_state(state_value), indexes)
     allow_from_failed = state_value == SimulationState.FAILED
@@ -772,10 +775,9 @@ def run_simulations_by_state(
         store,
         simulation,
         candidate_indices,
+        runtime,
         allow_from_failed=allow_from_failed,
         verbose=verbose,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
 
 
@@ -803,14 +805,14 @@ def run_pending_simulations(
     Returns:
         Execution counters for attempted/succeeded/failed simulations.
     """
+    runtime = normalize_runtime_settings({}, num_workers=num_workers, chunk_multiple=chunk_multiple)
     return run_simulations_by_state(
         store,
         simulation,
         SimulationState.PENDING,
+        runtime,
         verbose=verbose,
         indexes=indexes,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )
 
 
@@ -838,12 +840,12 @@ def run_failed_simulations(
     Returns:
         Execution counters for attempted/succeeded/failed simulations.
     """
+    runtime = normalize_runtime_settings({}, num_workers=num_workers, chunk_multiple=chunk_multiple)
     return run_simulations_by_state(
         store,
         simulation,
         SimulationState.FAILED,
+        runtime,
         verbose=verbose,
         indexes=indexes,
-        num_workers=num_workers,
-        chunk_multiple=chunk_multiple,
     )

@@ -10,6 +10,7 @@ from astropy import units as u
 
 from ao_predict.persistence import SimulationStore
 from ao_predict.simulation.helpers import normalize_psf_pixel_sum
+from ao_predict import RuntimeSettings
 from ao_predict.simulation import (
     Simulation,
     SimulationContext,
@@ -34,6 +35,7 @@ from mock_simulation import (
     FailingWarmupMockSimulation,
     FailOnceMockSimulation,
     MockSimulation,
+    RuntimeMockSimulation,
     WarmupMockSimulation,
 )
 
@@ -1091,6 +1093,42 @@ def test_runner_parallel_reconstructs_simulation_from_persisted_payload(tmp_path
     assert summary == RunSummary(attempted=3, succeeded=3, failed=0)
 
 
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_api_applies_runtime_to_serial_and_worker_models(tmp_path, num_workers):
+    from ao_predict import run_simulations_by_state as execute
+
+    dataset_path = tmp_path / "runtime.h5"
+    store = SimulationStore(dataset_path)
+    store.create(_mock_simulation(RuntimeMockSimulation), _setup(), _options(), save_psfs=True)
+    runtime = RuntimeSettings(
+        num_workers=num_workers, chunk_multiple=1, specific_fields={"ready": True},
+    )
+
+    assert execute(dataset_path, runtime=runtime) == RunSummary(attempted=3, succeeded=3, failed=0)
+    assert dataset_path.with_suffix(".complete").exists()
+    assert "ready" not in store.read_simulation()
+    assert "runtime" not in store.read_simulation()
+
+
+def test_runtime_completion_waits_for_pending_rows_and_retries(tmp_path):
+    from ao_predict import resume_simulations
+    from ao_predict import run_simulations_by_state as execute
+
+    dataset_path = tmp_path / "runtime.h5"
+    store = SimulationStore(dataset_path)
+    store.create(_mock_simulation(RuntimeMockSimulation), _setup(), _options(), save_psfs=True)
+    store.write_simulation_failure(1)
+    runtime = RuntimeSettings(specific_fields={"ready": True})
+    completed = dataset_path.with_suffix(".complete")
+
+    assert execute(dataset_path, indexes=[0], runtime=runtime).succeeded == 1
+    assert not completed.exists()
+    assert execute(dataset_path, runtime=runtime).succeeded == 1
+    assert not completed.exists()
+    assert resume_simulations(dataset_path, runtime=runtime).succeeded == 1
+    assert completed.exists()
+
+
 def test_runner_parallel_calls_worker_warmup(tmp_path):
     data_path = tmp_path / "parallel_warmup.h5"
     store = SimulationStore(data_path)
@@ -1231,8 +1269,7 @@ def test_runner_parallel_failure_isolation_and_retry(tmp_path):
         store,
         MockSimulation(),
         SimulationState.FAILED,
-        num_workers=2,
-        chunk_multiple=1,
+        RuntimeSettings(num_workers=2, chunk_multiple=1),
     )
     assert second == RunSummary(attempted=1, succeeded=1, failed=0)
     with h5py.File(data_path, "r") as f:
@@ -1272,9 +1309,8 @@ def test_runner_parallel_filters_pending_and_failed_indexes(tmp_path):
         failed_store,
         MockSimulation(),
         SimulationState.FAILED,
+        RuntimeSettings(num_workers=2, chunk_multiple=1),
         indexes=[2],
-        num_workers=2,
-        chunk_multiple=1,
     )
     assert failed_summary == RunSummary(attempted=1, succeeded=1, failed=0)
     with h5py.File(failed_path, "r") as f:

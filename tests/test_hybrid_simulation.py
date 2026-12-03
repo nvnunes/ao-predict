@@ -190,6 +190,84 @@ def test_preparation_records_model_from_simulation_name(tmp_path, name, expected
     assert sim._model is None
 
 
+def test_hybrid_automatic_cache_path_depends_on_dataset(tmp_path, monkeypatch):
+    dataset = tmp_path / "dataset.h5"
+    simulation = HybridSimulation()
+    simulation.configure_runtime({"cache": {"disk_bytes": 1000}}, dataset_path=dataset)
+    original_path = simulation._cache_settings.disk_path
+
+    monkeypatch.chdir(tmp_path)
+    simulation.configure_runtime({"cache": {"disk_bytes": 2000}}, dataset_path=Path("dataset.h5"))
+    assert simulation._cache_settings.disk_path == original_path
+    assert simulation._cache_settings.disk_bytes == 2000
+
+    simulation.configure_runtime({"cache": {"disk_bytes": 1000}}, dataset_path=tmp_path / "other.h5")
+    assert simulation._cache_settings.disk_path != original_path
+
+
+@pytest.mark.parametrize("automatic, clear_on_success", [(True, True), (True, False), (False, False)])
+def test_hybrid_completion_cleans_only_enabled_automatic_cache(tmp_path, monkeypatch, automatic, clear_on_success):
+    from ao_predict.simulation import hybrid
+
+    dataset = tmp_path / "dataset.h5"
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(hybrid, "_dataset_cache_path", lambda _dataset: cache_dir)
+    settings = {"disk_bytes": 1000, "clear_on_success": clear_on_success}
+    if not automatic:
+        settings["disk_path"] = cache_dir
+    simulation = HybridSimulation()
+    simulation.configure_runtime({"cache": settings}, dataset_path=dataset)
+    payload = _simulation_payload(tmp_path)
+    configuration = replace(
+        simulation._load_model_configuration(payload),
+        lo_model=hybrid_ao_psf.LowOrderModel.ANALYTICAL,
+    )
+    monkeypatch.setattr(simulation, "_load_model_configuration", lambda _payload: configuration)
+    model = Mock(spec=hybrid_ao_psf.BaseModel, dtype=configuration.dtype)
+    loader = Mock(return_value=model)
+    monkeypatch.setattr(hybrid, "load_model", loader)
+    simulation.load_simulation_payload(payload)
+    assert loader.call_args.kwargs["cache"].directory == cache_dir.resolve()
+    assert cache_dir.is_dir()
+
+    simulation.complete_runtime()
+    assert cache_dir.exists() is not clear_on_success
+    simulation.complete_runtime()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"disk_bytes": 1000, "disk_path": "/explicit/cache", "clear_on_success": True},
+        {"ram_bytes": 1000, "clear_on_success": True},
+    ],
+)
+def test_hybrid_rejects_cleanup_without_an_automatic_disk_cache(tmp_path, settings):
+    with pytest.raises(ValueError, match="clear_on_success requires disk_bytes and an omitted disk_path"):
+        HybridSimulation().configure_runtime({"cache": settings}, dataset_path=tmp_path / "dataset.h5")
+
+
+def test_hybrid_rejects_a_managed_cache_path_that_is_a_symlink(tmp_path, monkeypatch):
+    from ao_predict.simulation import hybrid
+
+    cache_dir = tmp_path / "cache"
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    notes = unrelated / "notes.txt"
+    notes.write_text("keep this", encoding="utf-8")
+    cache_dir.symlink_to(unrelated, target_is_directory=True)
+    monkeypatch.setattr(hybrid, "_dataset_cache_path", lambda _dataset: cache_dir)
+    settings = hybrid._CacheSettings.from_mapping(
+        {"disk_bytes": 1000, "clear_on_success": True}, tmp_path / "dataset.h5",
+    )
+
+    with pytest.raises(ValueError, match="Automatic cache cleanup requires a real directory"):
+        settings.create_cache()
+
+    assert cache_dir.is_symlink()
+    assert list(unrelated.iterdir()) == [notes]
+
+
 def test_hybrid_exports_and_short_name_resolution() -> None:
     from ao_predict import simulation
 
@@ -1174,7 +1252,7 @@ def test_hybrid_run_persists_jitter_through_public_dataset_path(tmp_path: Path, 
 
     ao_predict.validate_dataset_matches_request(dataset_path, request)
 
-    summary = run_simulations_by_state(dataset_path, num_workers=1)
+    summary = run_simulations_by_state(dataset_path, runtime={}, num_workers=1)
 
     assert summary.succeeded == 1
     store = SimulationStore(dataset_path)
@@ -1327,7 +1405,7 @@ def test_hybrid_validation_diagnostics_are_persisted_and_readable(
     )
 
     store = SimulationStore(dataset_path)
-    summary = run_simulations_by_state(dataset_path, num_workers=1)
+    summary = run_simulations_by_state(dataset_path, runtime={}, num_workers=1)
 
     assert summary.succeeded == 1
     store.validate_schema()
@@ -1405,7 +1483,7 @@ def test_hybrid_debug_string_diagnostics_read_as_text(tmp_path: Path, monkeypatc
         )
     )
 
-    summary = run_simulations_by_state(dataset_path, num_workers=1)
+    summary = run_simulations_by_state(dataset_path, runtime={}, num_workers=1)
 
     assert summary.succeeded == 1
     runtime_ini_text = SimulationStore(dataset_path).read_simulation_diagnostics(0)["mastsel"]["effective_ini"]

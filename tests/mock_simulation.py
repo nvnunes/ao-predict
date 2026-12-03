@@ -187,6 +187,22 @@ class MockSimulation(BaseSimulation):
         )
 
 
+class RuntimeMockSimulation(MockSimulation):
+    """Mock adapter that needs settings before binding the simulation payload."""
+
+    def configure_runtime(self, settings, *, dataset_path=None) -> None:
+        self.runtime_ready = settings == {"ready": True} and dataset_path is not None
+        self.runtime_completion = dataset_path.with_suffix(".complete")
+
+    def complete_runtime(self) -> None:
+        self.runtime_completion.touch()
+
+    def load_simulation_payload(self, simulation_payload) -> None:
+        if not getattr(self, "runtime_ready", False):
+            raise RuntimeError("Expected runtime settings before binding")
+        super().load_simulation_payload(simulation_payload)
+
+
 class WarmupMockSimulation(MockSimulation):
     """Mock backend that requires worker warmup before execution."""
 

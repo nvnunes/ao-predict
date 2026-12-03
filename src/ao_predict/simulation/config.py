@@ -11,6 +11,7 @@ It also converts table/broadcast options into the canonical columnar
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import math
 import re
 from typing import Mapping
@@ -35,6 +36,61 @@ from .validation import (
     validate_atm_profile_ids,
     validate_options_payload_core,
 )
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """Settings for an execution pass.
+
+    Attributes:
+        num_workers: Number of local worker processes. One runs serially.
+        chunk_multiple: Number of rows assigned to each parallel worker chunk.
+        specific_fields: Runtime settings interpreted by the selected adapter.
+    """
+
+    num_workers: int = 1
+    chunk_multiple: int = 10
+    specific_fields: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("num_workers", "chunk_multiple"):
+            value = int(getattr(self, name))
+            if value < 1:
+                raise ValueError(f"{name} must be >= 1.")
+            object.__setattr__(self, name, value)
+        if not isinstance(self.specific_fields, Mapping):
+            raise TypeError("RuntimeSettings.specific_fields must be a mapping.")
+        fields = dict(self.specific_fields)
+        if fields.keys() & {"num_workers", "chunk_multiple"}:
+            raise ValueError("Set num_workers and chunk_multiple on RuntimeSettings directly.")
+        object.__setattr__(self, "specific_fields", fields)
+
+
+def normalize_runtime_settings(
+    runtime: RuntimeSettings | Mapping[str, object],
+    *,
+    num_workers: int | None = None,
+    chunk_multiple: int | None = None,
+) -> RuntimeSettings:
+    """Normalize adapter fields and apply explicit scheduling overrides."""
+    if isinstance(runtime, RuntimeSettings):
+        if num_workers is None and chunk_multiple is None:
+            return runtime
+        fields = runtime.specific_fields
+        configured_workers = runtime.num_workers
+        configured_chunks = runtime.chunk_multiple
+    elif isinstance(runtime, Mapping):
+        fields = dict(runtime)
+        configured_workers = fields.pop("num_workers", 1)
+        configured_chunks = fields.pop("chunk_multiple", 10)
+    else:
+        raise TypeError("runtime must be RuntimeSettings or a mapping.")
+
+    return RuntimeSettings(
+        num_workers=configured_workers if num_workers is None else num_workers,
+        chunk_multiple=configured_chunks if chunk_multiple is None else chunk_multiple,
+        specific_fields=fields,
+    )
 
 
 def _split_simulation_name(name: str) -> tuple[str, str | None]:

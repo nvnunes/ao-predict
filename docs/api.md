@@ -406,7 +406,46 @@ Stats note:
 - ao-predict computes the core stats from PSFs and assembles the final `result.stats`.
 - Simulations contribute only declared extra stats through the `Simulation.build_extra_stats(...)` hook.
 
-### `run_simulations_by_state(dataset_path: str | Path, *, state: SimulationState | int = SimulationState.PENDING, verbose: bool = False, indexes: list[int] | None = None, num_workers: int = 1, chunk_multiple: int = 10) -> RunSummary`
+### `RuntimeSettings`
+
+Pass `runtime=RuntimeSettings()` or `runtime={}` to use the defaults of
+one worker and ten rows per parallel chunk. The typed form has
+`num_workers`, `chunk_multiple` and `specific_fields`. The mapping form
+accepts worker settings and adapter keys together, as in the YAML
+`runtime` section. Existing `num_workers=` and `chunk_multiple=` arguments
+override the corresponding fields for that call.
+
+For Analytical or Precomputed Hybrid predictions, `cache` enables AO Core
+preparation reuse. Each worker has its own RAM cache. Workers with the
+same disk path and disk budget share disk entries. With `disk_bytes`
+and an omitted `disk_path`, AO Predict derives a temporary cache directory
+from the resolved dataset path so later runs can reuse it.
+`clear_on_success=True` removes that directory after all rows succeed.
+An explicit `disk_path` is mutually exclusive with automatic cleanup.
+See the [runtime cache settings](cli.md#runtime-settings) for disk sharing
+requirements and retention rules.
+
+```python
+from ao_predict import RuntimeSettings, resume_simulations
+
+runtime = RuntimeSettings(
+    num_workers=2,
+    specific_fields={
+        "cache": {
+            "ram_bytes": 4_000_000_000,
+            "disk_bytes": 20_000_000_000,
+            "clear_on_success": True,
+        },
+    },
+)
+resume_simulations("dataset.h5", runtime=runtime)
+```
+
+Runtime settings apply to scheduling and model execution. The saved
+dataset and configuration matching use the simulation, setup and options
+payloads.
+
+### `run_simulations_by_state(dataset_path: str | Path, *, state: SimulationState | int = SimulationState.PENDING, indexes: list[int] | None = None, runtime: RuntimeSettings | ConfigMapping, verbose: bool = False, num_workers: int | None = None, chunk_multiple: int | None = None) -> RunSummary`
 
 Run simulations for a selected source state.
 
@@ -422,7 +461,7 @@ Execution controls:
 - Each worker loads its simulation and setup on its first chunk of an execution pass, then reuses the simulation across that pass's chunks.
 - Simulation implementations may override `Simulation.warmup_worker()` to prepare worker-local state after loading.
 
-### `resume_simulations(dataset_path: str | Path, *, expected_request: InitDatasetRequest | None = None, verbose: bool = False, num_workers: int = 1, chunk_multiple: int = 10) -> RunSummary`
+### `resume_simulations(dataset_path: str | Path, *, expected_request: InitDatasetRequest | None = None, runtime: RuntimeSettings | ConfigMapping, verbose: bool = False, num_workers: int | None = None, chunk_multiple: int | None = None) -> RunSummary`
 
 Resume a dataset by running pending rows and retrying only preexisting failures.
 
@@ -758,8 +797,8 @@ request = InitDatasetRequest(
 
 num_sims = init_dataset(request)
 dataset_path = Path(request.dataset_path)
-summary = run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
-resume_summary = resume_simulations(dataset_path, expected_request=request)
+summary = run_simulations_by_state(dataset_path, state=SimulationState.PENDING, runtime={})
+resume_summary = resume_simulations(dataset_path, expected_request=request, runtime={})
 validate_dataset_matches_request(dataset_path, request)
 status = check_dataset(dataset_path)
 
@@ -828,7 +867,7 @@ request = aop.InitDatasetRequest(
     options=aop.OptionsConfig(option_arrays={"zenith_angle": [20] * u.deg}),
 )
 aop.init_dataset(request)
-aop.run_simulations_by_state(request.dataset_path)
+aop.run_simulations_by_state(request.dataset_path, runtime={})
 ```
 
 This example uses the science wavelength, source coordinates and detector

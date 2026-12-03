@@ -52,7 +52,7 @@ def main() -> None:
     # Execute all simulations still marked pending, then validate the completed
     # dataset so the example fails loudly if persistence or result contracts
     # were not satisfied.
-    summary = run_simulations_by_state(dataset_path, state=SimulationState.PENDING)
+    summary = run_simulations_by_state(dataset_path, runtime={}, state=SimulationState.PENDING)
     status = check_dataset(dataset_path)
 
     print(f"Initialized dataset: {dataset_path}")
