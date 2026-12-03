@@ -71,6 +71,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
 
     EXTRA_STAT_JITTER = "jitter"
     KEY_LO_MODEL = "lo_model"
+    KEY_HO_MODEL = "ho_model"
     KEY_PREDICTION_INPUTS_CHECKSUM = "prediction_inputs_checksum"
     KEY_RUNTIME_RESULT = "hybrid_result"
 
@@ -109,6 +110,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         supported = {
             schema.KEY_SIMULATION_NAME, schema.KEY_CFG_SIMULATION_BASE_PATH, self.KEY_SETUP_CONFIG_PATH,
             schema.KEY_SIMULATION_PRECISION, schema.KEY_SIMULATION_DIAGNOSTICS_LEVEL,
+            self.KEY_HO_MODEL,
         }
         unsupported = simulation_cfg.keys() - supported
         if unsupported:
@@ -120,7 +122,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         payload = super().prepare_simulation_payload(base_simulation_payload, simulation_cfg)
         _, selector = _split_simulation_name(simulation_cfg.get("name", self.name))
         payload[self.KEY_LO_MODEL] = selector or DEFAULT_LO_MODEL
+        payload[self.KEY_HO_MODEL] = simulation_cfg.get(self.KEY_HO_MODEL)
         configuration = self._load_model_configuration(payload)
+        payload[self.KEY_HO_MODEL] = configuration.ho_model
         payload[self.KEY_PREDICTION_INPUTS_CHECKSUM] = configuration.prediction_inputs_checksum()
         return payload
 
@@ -155,7 +159,9 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         lo_model = payload[self.KEY_LO_MODEL]
         ini = self._payload_ini(payload, payload[self.KEY_CONFIG_SOURCE_PATH])
         dtype = payload.get(schema.KEY_SIMULATION_PRECISION, "float32")
-        return load_model_configuration(lo_model, ini, dtype=dtype)
+        return load_model_configuration(
+            ini, ho_model=payload.get(self.KEY_HO_MODEL, "interpolated"), lo_model=lo_model, dtype=dtype,
+        )
 
     def _customize_model(self, model: BaseModel, simulation_payload: Mapping[str, Any]) -> BaseModel:
         """Return the newly constructed model with any instrument-specific adjustments.

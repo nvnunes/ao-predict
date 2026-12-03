@@ -135,7 +135,7 @@ def test_diagnostic_fields_follow_subclass_preparation(tmp_path: Path, monkeypat
 def test_batch_declarations_preserve_hybrid_physical_precision(tmp_path, monkeypatch):
     ini, science, _ = _write_hybrid_inputs(tmp_path)
     config = replace(
-        hybrid_ao_psf.load_model_configuration("mastsel", ini, dtype="float32"),
+        hybrid_ao_psf.load_model_configuration(ini, lo_model="mastsel", dtype="float32"),
         lo_model=hybrid_ao_psf.LowOrderModel.ANALYTICAL,
         ngs_psf_file=science,
         noise_model="sampled",
@@ -321,7 +321,7 @@ def test_model_hook_cannot_change_bound_precision(tmp_path):
 @pytest.mark.parametrize(
     ("lo_model", "error"),
     [
-        ("unknown", "'unknown' is not a valid LowOrderModel"),
+        ("unknown", "Invalid lo_model 'unknown'"),
         ("analytical", "Unsupported Analytical"),
     ],
 )
@@ -450,9 +450,9 @@ def test_hybrid_run_requires_a_prepared_request_for_the_row(tmp_path):
 
 
 def test_hybrid_binds_interpolators_at_dataset_precision(tmp_path: Path, monkeypatch) -> None:
-    def load_with_float64_default(lo_model, ini, *, dtype=None):
+    def load_with_float64_default(ini, *, lo_model=None, ho_model=None, dtype=None):
         return hybrid_ao_psf.load_model_configuration(
-            lo_model, ini, dtype="float64" if dtype is None else dtype,
+            ini, ho_model=ho_model, lo_model=lo_model, dtype="float64" if dtype is None else dtype,
         )
 
     monkeypatch.setattr(
