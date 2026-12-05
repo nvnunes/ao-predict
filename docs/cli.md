@@ -144,24 +144,43 @@ runtime:
 
 Analytical and Precomputed Hybrid simulations accept `cache`.
 `ram_bytes` is per worker and defaults to 4 GB when caching is enabled.
-Set `disk_bytes` to enable a shared disk cache on POSIX. Eligible
-preparations reach disk when evicted from RAM or when larger than the
-RAM budget. The example sets `ram_bytes: 0` for disk-only retention.
+A RAM budget of zero sends eligible entries directly to a writable disk
+path. With a positive budget, eligible entries spill when evicted or
+when larger than the RAM budget.
 
-By default, AO Predict derives the directory from the resolved dataset
-path, under `/private/tmp` on macOS or the system temporary directory on
-other POSIX systems. Later runs of the same dataset can reuse that
-directory. Use owner-controlled storage with trusted files and give
-concurrent workers sharing the directory the same disk budget. The
-budget can change between runs. [AO Core disk cache guide](https://github.com/nvnunes/ao-core/blob/main/docs/scientific-models.md#sharing-preparations-across-workers)
+Use `paths` to search several disk directories in order after RAM. This
+example reads a shared cache and writes new entries to a dataset-managed
+cache.
 
-`clear_on_success: true` removes the automatically created cache after
-every row in the dataset has succeeded. The default is `false`. The cache
-is retained while any row is pending or failed. AO Predict rejects a symlink
-at the managed cache path when automatic cleanup is enabled. Both
-`clear_on_success: true` and an explicit `disk_path` require `disk_bytes`. An explicit path selects
-a caller-owned cache and is mutually exclusive with automatic cleanup.
-Relative explicit paths resolve from the command's working directory.
+```yaml
+runtime:
+  cache:
+    ram_bytes: 4000000000
+    clear_on_success: true
+    paths:
+      - path: /local/ao-cache/shared
+        retention: readonly
+      - retention: lru
+        max_disk_bytes: 8000000000
+```
+
+Specify at most one writable entry, using `lru` or `warmup` retention
+and a positive `max_disk_bytes`. An `lru` entry can omit `path` to
+request a dataset-managed directory. Relative explicit paths resolve
+from the command's working directory. For one path, use the shorthand
+`disk_bytes` and optional `disk_path` shown above.
+
+AO Predict derives the managed directory from the resolved dataset path,
+under `/private/tmp` on macOS or the system temporary directory on other
+POSIX systems. Later runs of the same dataset can reuse that directory.
+Use owner-controlled storage with trusted files and give concurrent
+workers sharing a writable directory the same disk budget. [AO Core disk cache guide](https://github.com/nvnunes/ao-core/blob/main/docs/scientific-models.md#sharing-preparations-across-workers)
+
+`clear_on_success: true` requires a dataset-managed directory and clears
+it after every row has succeeded and its results are saved. Read-only
+paths remain available. Pending or failed rows keep the managed cache for
+resume. The managed path must be a real directory when automatic cleanup
+is enabled. The default is `clear_on_success: false`.
 
 ## `simulate check`
 

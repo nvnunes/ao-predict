@@ -415,15 +415,12 @@ accepts worker settings and adapter keys together, as in the YAML
 `runtime` section. Existing `num_workers=` and `chunk_multiple=` arguments
 override the corresponding fields for that call.
 
-For Analytical or Precomputed Hybrid predictions, `cache` enables AO Core
-preparation reuse. Each worker has its own RAM cache. Workers with the
-same disk path and disk budget share disk entries. With `disk_bytes`
-and an omitted `disk_path`, AO Predict derives a temporary cache directory
-from the resolved dataset path so later runs can reuse it.
-`clear_on_success=True` removes that directory after all rows succeed.
-An explicit `disk_path` is mutually exclusive with automatic cleanup.
-See the [runtime cache settings](cli.md#runtime-settings) for disk sharing
-requirements and retention rules.
+For Analytical or Precomputed Hybrid predictions, pass `cache` under
+`RuntimeSettings.specific_fields`. Each worker has its own RAM cache and
+searches the configured disk paths in order. An `lru` entry with an
+omitted path uses the dataset-managed directory. `clear_on_success=True`
+clears only that directory after all rows succeed and their results are saved.
+See the [runtime cache settings](cli.md#runtime-settings).
 
 ```python
 from ao_predict import RuntimeSettings, resume_simulations
@@ -433,8 +430,11 @@ runtime = RuntimeSettings(
     specific_fields={
         "cache": {
             "ram_bytes": 4_000_000_000,
-            "disk_bytes": 20_000_000_000,
             "clear_on_success": True,
+            "paths": [
+                {"path": "/local/ao-cache/shared", "retention": "readonly"},
+                {"retention": "lru", "max_disk_bytes": 8_000_000_000},
+            ],
         },
     },
 )

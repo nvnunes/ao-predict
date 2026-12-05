@@ -9,6 +9,7 @@ import h5py
 import hybrid_ao_psf
 import numpy as np
 import pytest
+from ao_core.models import DiskCache
 from ao_core.photometry import WFSPhotometryConfig, magnitudes_to_photons_per_frame
 from ao_core.stats import PsfMetadata
 from astropy import units as u
@@ -28,6 +29,7 @@ import ao_predict
 from ao_predict import (
     InitDatasetRequest,
     OptionsConfig,
+    RuntimeSettings,
     SetupConfig,
     SimulationConfig,
     run_simulations_by_state,
@@ -235,6 +237,85 @@ def test_hybrid_completion_cleans_only_enabled_automatic_cache(tmp_path, monkeyp
     simulation.complete_runtime()
 
 
+def test_hybrid_ordered_cache_cleanup_preserves_readonly_paths(tmp_path, monkeypatch):
+    from ao_predict.simulation import hybrid
+    from ao_predict.simulation.api import _complete_runtime
+
+    dataset = tmp_path / "dataset.h5"
+    managed = tmp_path / "managed"
+    monkeypatch.setattr(hybrid, "_dataset_cache_path", lambda _dataset: managed)
+
+    def lookup(cache, entry_name, value):
+        return cache.get_or_compute((entry_name,), lambda: value, policy="ram_and_disk")
+
+    shared = [tmp_path / "first", tmp_path / "last"]
+    for index, path in enumerate(shared):
+        seed = DiskCache(path=path, max_disk_bytes=2000, max_bytes=0)
+        lookup(seed, "priority", index)
+    seeded = {
+        entry: (entry.read_bytes(), entry.stat().st_mtime_ns)
+        for directory in shared
+        for entry in directory.glob("*.prepared")
+    }
+    assert len(seeded) == 2
+
+    runtime = RuntimeSettings(specific_fields={
+        "cache": {
+            "ram_bytes": 0,
+            "clear_on_success": True,
+            "paths": [
+                {"path": shared[0], "retention": "readonly"},
+                {"retention": "lru", "max_disk_bytes": 2000},
+                {"path": shared[1], "retention": "readonly"},
+            ],
+        },
+    })
+    simulation = HybridSimulation()
+    simulation.configure_runtime(runtime.specific_fields, dataset_path=dataset)
+    payload = _simulation_payload(tmp_path)
+    configuration = replace(
+        simulation._load_model_configuration(payload),
+        lo_model=hybrid_ao_psf.LowOrderModel.ANALYTICAL,
+    )
+    monkeypatch.setattr(simulation, "_load_model_configuration", lambda _payload: configuration)
+    loader = Mock(return_value=Mock(spec=hybrid_ao_psf.BaseModel, dtype=configuration.dtype))
+    monkeypatch.setattr(hybrid, "load_model", loader)
+
+    simulation.load_simulation_payload(payload)
+    cache = loader.call_args.kwargs["cache"]
+    assert cache.directory == managed
+    assert lookup(cache, "priority", "miss") == 0
+    assert not list(managed.glob("*.prepared"))
+    lookup(cache, "new-entry", "managed")
+    assert len(list(managed.glob("*.prepared"))) == 1
+
+    store = Mock(spec=SimulationStore)
+    store.num_sims.return_value = 2
+    store.indices_with_state.return_value = np.array([0])
+    _complete_runtime(store, simulation, runtime)
+    assert managed.exists()
+
+    store.indices_with_state.return_value = np.array([0, 1])
+    _complete_runtime(store, simulation, runtime)
+    _complete_runtime(store, simulation, runtime)
+    assert not managed.exists()
+    assert {
+        entry: (entry.read_bytes(), entry.stat().st_mtime_ns)
+        for directory in shared
+        for entry in directory.glob("*.prepared")
+    } == seeded
+
+
+@pytest.mark.parametrize("retention", ["lru", "warmup", "readonly"])
+def test_hybrid_ordered_cache_rejects_cleanup_of_explicit_paths(tmp_path, retention):
+    path = {"path": tmp_path / "shared", "retention": retention}
+    if retention != "readonly":
+        path["max_disk_bytes"] = 1000
+    settings = {"paths": [path], "clear_on_success": True}
+    with pytest.raises(ValueError, match="clear_on_success requires a dataset-managed writable path"):
+        HybridSimulation().configure_runtime({"cache": settings}, dataset_path=tmp_path / "dataset.h5")
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -247,7 +328,8 @@ def test_hybrid_rejects_cleanup_without_an_automatic_disk_cache(tmp_path, settin
         HybridSimulation().configure_runtime({"cache": settings}, dataset_path=tmp_path / "dataset.h5")
 
 
-def test_hybrid_rejects_a_managed_cache_path_that_is_a_symlink(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cache", [{"disk_bytes": 1000}, {"paths": [{"retention": "lru", "max_disk_bytes": 1000}]}])
+def test_hybrid_rejects_a_managed_cache_path_that_is_a_symlink(tmp_path, monkeypatch, cache):
     from ao_predict.simulation import hybrid
 
     cache_dir = tmp_path / "cache"
@@ -258,7 +340,7 @@ def test_hybrid_rejects_a_managed_cache_path_that_is_a_symlink(tmp_path, monkeyp
     cache_dir.symlink_to(unrelated, target_is_directory=True)
     monkeypatch.setattr(hybrid, "_dataset_cache_path", lambda _dataset: cache_dir)
     settings = hybrid._CacheSettings.from_mapping(
-        {"disk_bytes": 1000, "clear_on_success": True}, tmp_path / "dataset.h5",
+        {**cache, "clear_on_success": True}, tmp_path / "dataset.h5",
     )
 
     with pytest.raises(ValueError, match="Automatic cache cleanup requires a real directory"):
@@ -290,7 +372,7 @@ def test_hybrid_name_resolves_through_public_config_path(tmp_path: Path, name: s
     assert isinstance(sim, HybridSimulation)
     assert payload["name"] == sim.name
     assert payload["lo_model"] == "mastsel"
-    assert isinstance(create_simulation_from_payload(payload)._model, hybrid_ao_psf.MastselModel)
+    assert isinstance(create_simulation_from_payload(payload)._model, hybrid_ao_psf.MastselPsfModel)
 
 
 @pytest.mark.parametrize("name", ["Hybrid[]", "Hybrid[mastsel", "Hybrid[mastsel]extra"])
@@ -464,7 +546,7 @@ def test_hybrid_load_simulation_payload_binds_model_before_setup(tmp_path: Path)
     sim = HybridSimulation()
     sim.load_simulation_payload(_simulation_payload(tmp_path))
 
-    assert isinstance(sim._model, hybrid_ao_psf.MastselModel)
+    assert isinstance(sim._model, hybrid_ao_psf.MastselPsfModel)
 
     assert sim._model.science_psfs.psf_shape == (5, 5)
     assert set(sim._model.ngs_metrics.metric_names) == {"ee", "fwhm", "sr"}
@@ -476,14 +558,14 @@ def test_hybrid_prepares_requests_once_and_reuses_them_by_row(tmp_path, monkeypa
     simulation.load_setup_payload(_setup_payload())
     options = [(7, _options()), (3, {**_options(), "zenith_angle": 30 * u.deg})]
     built = []
-    prepare = hybrid_ao_psf.MastselModel.prepare_requests
+    prepare = hybrid_ao_psf.MastselPsfModel.prepare_requests
 
     def record_preparation(model, **observation_options):
         requests = prepare(model, **observation_options)
         built.append(requests)
         return requests
 
-    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "prepare_requests", record_preparation)
+    monkeypatch.setattr(hybrid_ao_psf.MastselPsfModel, "prepare_requests", record_preparation)
     engine = Mock()
     monkeypatch.setattr("ao_predict.simulation.hybrid.simulate", engine)
 
@@ -698,7 +780,7 @@ def test_hybrid_create_applies_science_offsets_to_runtime_setup(tmp_path: Path) 
 def test_init_checks_explicit_atmosphere_before_applying_ini_defaults(tmp_path, monkeypatch, field, accepts_atmosphere):
     ini, _, _ = _write_hybrid_inputs(tmp_path)
     # Exercise the adapter with the same inputs under both model contracts.
-    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "accepts_observation_atmosphere", accepts_atmosphere)
+    monkeypatch.setattr(hybrid_ao_psf.MastselPsfModel, "accepts_observation_atmosphere", accepts_atmosphere)
     setup = _setup_payload()
     profiles = setup.pop("atm_profiles")
     options = {"zenith_angle": [5, 25] * u.deg}
@@ -845,9 +927,9 @@ def test_hybrid_initialization_reads_ini_magnitudes_as_ngs_defaults(tmp_path, ex
 def test_default_photon_counts_use_model_photometry(tmp_path, monkeypatch, setup_factor, model_area):
     ini, _, _ = _write_hybrid_inputs(tmp_path)
     fixed = 1e10 * u.photon / (u.m**2 * u.s)
-    monkeypatch.setattr(hybrid_ao_psf.MastselModel, "fixed_ngs_magnitude_zeropoint", property(lambda self: fixed))
+    monkeypatch.setattr(hybrid_ao_psf.MastselPsfModel, "fixed_ngs_magnitude_zeropoint", property(lambda self: fixed))
     if model_area is not None:
-        monkeypatch.setattr(hybrid_ao_psf.MastselModel, "ngs_collecting_area", property(lambda self: model_area * u.m**2))
+        monkeypatch.setattr(hybrid_ao_psf.MastselPsfModel, "ngs_collecting_area", property(lambda self: model_area * u.m**2))
     setup = {"ee_apertures": [50] * u.mas}
     if setup_factor is not None:
         setup["ngs_magnitude_zeropoint"] = setup_factor * fixed

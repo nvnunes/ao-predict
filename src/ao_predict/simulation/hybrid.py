@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from sys import platform
 from tempfile import gettempdir
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ao_core.models import DiskCache, RamCache
@@ -37,6 +37,9 @@ from .coordinates import polar_to_cartesian, resolve_science_coordinates
 from .interfaces import SimulationContext, SimulationSetup
 from .tiptop_config_backed import TiptopConfigBackedSimulation
 
+if TYPE_CHECKING:
+    from ao_core.models import DiskCachePath
+
 
 @dataclass(frozen=True)
 class HybridSetup(BaseSimulationSetup):
@@ -61,62 +64,110 @@ class HybridDiagnosticsContext:
     ngs_used: np.ndarray
 
 
-def _dataset_cache_path(dataset_path: Path) -> Path:
+def _dataset_cache_path(dataset_path: Path | None) -> Path:
+    if dataset_path is None:
+        raise ValueError("An automatic disk cache requires the dataset path.")
     digest = sha256(os.fsencode(dataset_path.resolve())).hexdigest()
     temp_root = Path("/private/tmp") if platform == "darwin" else Path(gettempdir())
     user_prefix = f"{os.getuid()}-" if os.name == "posix" else ""
     return temp_root / f"ao-predict-cache-{user_prefix}{digest}"
 
 
+def _ordered_cache_paths(
+    values: object, dataset_path: Path | None,
+) -> tuple[tuple[DiskCachePath, ...], Path | None]:
+    try:
+        from ao_core.models import DiskCachePath
+    except ImportError as exc:
+        raise RuntimeError("Ordered disk cache paths require AO Core's DiskCachePath.") from exc
+
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError("runtime.cache.paths must be a nonempty list.")
+    paths = []
+    managed_path = None
+    for index, entry in enumerate(values):
+        label = f"runtime.cache.paths[{index}]"
+        if not isinstance(entry, Mapping):
+            raise TypeError(f"{label} must be a mapping.")
+        options = dict(entry)
+        if "path" not in options:
+            if options.get("retention") != "lru":
+                raise ValueError(f"{label} may omit path only with lru retention.")
+            if managed_path is not None:
+                raise ValueError("runtime.cache.paths accepts only one dataset-managed cache path.")
+            managed_path = _dataset_cache_path(dataset_path)
+            options["path"] = managed_path
+        else:
+            path = options["path"]
+            if not isinstance(path, (str, Path)) or (isinstance(path, str) and not path.strip()):
+                raise TypeError(f"{label}.path must be a nonempty path.")
+        try:
+            paths.append(DiskCachePath(**options))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+    return tuple(paths), managed_path
+
+
 @dataclass(frozen=True)
 class _CacheSettings:
     ram_bytes: int | None
-    disk_bytes: int | None
-    disk_path: str | Path | None
-    clear_on_success: bool
+    disk_bytes: int | None = None
+    disk_path: str | Path | None = None
+    paths: tuple[DiskCachePath, ...] = ()
+    cleanup_path: Path | None = None
 
     @classmethod
     def from_mapping(cls, values: object, dataset_path: Path | None) -> _CacheSettings:
         if not isinstance(values, Mapping):
             raise TypeError("runtime.cache must be a mapping.")
-        unknown = values.keys() - {"ram_bytes", "disk_bytes", "disk_path", "clear_on_success"}
+        unknown = values.keys() - {"ram_bytes", "disk_bytes", "disk_path", "paths", "clear_on_success"}
         if unknown:
             names = ", ".join(sorted(unknown))
             raise ValueError(f"Unknown runtime.cache settings: {names}.")
         ram_bytes = values.get("ram_bytes")
-        disk_bytes = values.get("disk_bytes")
-        disk_path = values.get("disk_path")
         if ram_bytes is not None and (type(ram_bytes) is not int or ram_bytes < 0):
             raise ValueError("runtime.cache.ram_bytes must be a nonnegative integer.")
+        clear_on_success = values.get("clear_on_success", False)
+        if not isinstance(clear_on_success, bool):
+            raise TypeError("runtime.cache.clear_on_success must be a boolean.")
+
+        if "paths" in values:
+            if "disk_path" in values or "disk_bytes" in values:
+                raise ValueError("Choose runtime.cache.paths or the single-path cache settings.")
+            paths, managed_path = _ordered_cache_paths(values["paths"], dataset_path)
+            if clear_on_success and managed_path is None:
+                raise ValueError("runtime.cache.clear_on_success requires a dataset-managed writable path.")
+            return cls(ram_bytes, paths=paths, cleanup_path=managed_path if clear_on_success else None)
+
+        disk_bytes = values.get("disk_bytes")
+        disk_path = values.get("disk_path")
         if disk_bytes is not None and (type(disk_bytes) is not int or disk_bytes < 1):
             raise ValueError("runtime.cache.disk_bytes must be a positive integer.")
         if disk_path is not None and (not isinstance(disk_path, (str, Path)) or disk_path == ""):
             raise TypeError("runtime.cache.disk_path must be a nonempty path.")
-        clear_on_success = values.get("clear_on_success", False)
-        if not isinstance(clear_on_success, bool):
-            raise TypeError("runtime.cache.clear_on_success must be a boolean.")
         if clear_on_success and (disk_path is not None or disk_bytes is None):
             raise ValueError("runtime.cache.clear_on_success requires disk_bytes and an omitted disk_path.")
         if disk_path is not None and disk_bytes is None:
             raise ValueError("runtime.cache.disk_path requires disk_bytes.")
 
         if disk_bytes is not None and disk_path is None:
-            if dataset_path is None:
-                raise ValueError("An automatic disk cache requires the dataset path.")
             disk_path = _dataset_cache_path(dataset_path)
-        return cls(ram_bytes, disk_bytes, disk_path, clear_on_success)
+        return cls(ram_bytes, disk_bytes, disk_path, cleanup_path=disk_path if clear_on_success else None)
 
     def create_cache(self) -> RamCache:
         ram_options = {} if self.ram_bytes is None else {"max_bytes": self.ram_bytes}
-        if self.disk_path is not None and self.disk_bytes is not None:
-            path = Path(self.disk_path)
-            if self.clear_on_success and path.is_symlink():
-                raise ValueError(f"Automatic cache cleanup requires a real directory at {path}.")
-            cache = DiskCache(path=path, max_disk_bytes=self.disk_bytes, **ram_options)
-            if self.clear_on_success and cache.directory != path.parent.resolve() / path.name:
-                raise ValueError(f"Automatic cache cleanup requires a real directory at {path}.")
-            return cache
-        return RamCache(**ram_options)
+        cleanup_path = self.cleanup_path
+        if cleanup_path is not None and cleanup_path.is_symlink():
+            raise ValueError(f"Automatic cache cleanup requires a real directory at {cleanup_path}.")
+        if self.paths:
+            cache = DiskCache(paths=self.paths, **ram_options)
+        elif self.disk_path is not None and self.disk_bytes is not None:
+            cache = DiskCache(path=self.disk_path, max_disk_bytes=self.disk_bytes, **ram_options)
+        else:
+            return RamCache(**ram_options)
+        if cleanup_path is not None and cache.directory != cleanup_path.parent.resolve() / cleanup_path.name:
+            raise ValueError(f"Automatic cache cleanup requires a real directory at {cleanup_path}.")
+        return cache
 
 
 class HybridSimulation(TiptopConfigBackedSimulation):
@@ -230,7 +281,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             if configuration.lo_model is LowOrderModel.MASTSEL:
                 raise ValueError("runtime.cache requires Analytical or Precomputed Hybrid LO.")
             cache = self._cache_settings.create_cache()
-            if self._cache_settings.clear_on_success and isinstance(cache, DiskCache):
+            if self._cache_settings.cleanup_path is not None and isinstance(cache, DiskCache):
                 disk_cache_to_clear = cache
         model = load_model(configuration, cache=cache)
         model = self._customize_model(model, simulation_payload)
