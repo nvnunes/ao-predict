@@ -246,7 +246,7 @@ def test_hybrid_ordered_cache_cleanup_preserves_readonly_paths(tmp_path, monkeyp
     monkeypatch.setattr(hybrid, "_dataset_cache_path", lambda _dataset: managed)
 
     def lookup(cache, entry_name, value):
-        return cache.get_or_compute((entry_name,), lambda: value, policy="ram_and_disk")
+        return cache.get_or_compute(entry_name, (), lambda: value, policy="ram_and_disk")
 
     shared = [tmp_path / "first", tmp_path / "last"]
     for index, path in enumerate(shared):
@@ -255,7 +255,7 @@ def test_hybrid_ordered_cache_cleanup_preserves_readonly_paths(tmp_path, monkeyp
     seeded = {
         entry: (entry.read_bytes(), entry.stat().st_mtime_ns)
         for directory in shared
-        for entry in directory.glob("*.prepared")
+        for entry in directory.rglob("*.prepared")
     }
     assert len(seeded) == 2
 
@@ -285,9 +285,9 @@ def test_hybrid_ordered_cache_cleanup_preserves_readonly_paths(tmp_path, monkeyp
     cache = loader.call_args.kwargs["cache"]
     assert cache.directory == managed
     assert lookup(cache, "priority", "miss") == 0
-    assert not list(managed.glob("*.prepared"))
+    assert not list(managed.rglob("*.prepared"))
     lookup(cache, "new-entry", "managed")
-    assert len(list(managed.glob("*.prepared"))) == 1
+    assert len(list(managed.rglob("*.prepared"))) == 1
 
     store = Mock(spec=SimulationStore)
     store.num_sims.return_value = 2
@@ -302,7 +302,7 @@ def test_hybrid_ordered_cache_cleanup_preserves_readonly_paths(tmp_path, monkeyp
     assert {
         entry: (entry.read_bytes(), entry.stat().st_mtime_ns)
         for directory in shared
-        for entry in directory.glob("*.prepared")
+        for entry in directory.rglob("*.prepared")
     } == seeded
 
 
