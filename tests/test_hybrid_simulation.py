@@ -434,12 +434,17 @@ def test_instrument_consumes_its_inputs_and_loads_its_own_metadata(tmp_path):
     sim.load_simulation_payload(payload)
 
 
-def test_model_hook_runs_once_per_load_and_accepts_libraries_from_the_ini(tmp_path):
-    built = []
+def test_model_hooks_run_once_per_load_and_accept_libraries_from_the_ini(tmp_path):
+    calls = []
 
     class InstrumentHybrid(HybridSimulation):
+        def _load_model(self, configuration, *, cache):
+            model = super()._load_model(configuration, cache=cache)
+            calls.append(("load", model))
+            return model
+
         def _customize_model(self, model, simulation_payload):
-            built.append(model)
+            calls.append(("customize", model))
             return model
 
     ini, science, metrics = _write_hybrid_inputs(tmp_path)
@@ -448,12 +453,14 @@ def test_model_hook_runs_once_per_load_and_accepts_libraries_from_the_ini(tmp_pa
     ini.unlink()
     sim.load_simulation_payload(payload)
     sim.load_setup_payload(_setup_payload())
-    assert len(built) == 1
+    original = sim._model
+    assert calls == [("load", original), ("customize", original)]
     first = sim.create(0, _options())
     assert first.runtime["model"] is sim.create(1, _options()).runtime["model"]
     sim.load_simulation_payload(payload)
-    assert len(built) == 2 and built[0] is not built[1]
-    assert sim._model is built[1]
+    loaded = sim._model
+    assert loaded is not original
+    assert calls[2:] == [("load", loaded), ("customize", loaded)]
 
 
 def test_model_hook_cannot_change_bound_precision(tmp_path):
@@ -1095,21 +1102,21 @@ def test_hybrid_run_calls_mastsel_with_metrics_and_converts_units(tmp_path: Path
     monkeypatch.setattr("hybrid_ao_psf.mastsel.model._load_mavis_lo", lambda: FakeMavisLO)
 
     science_positions = []
-    evaluate_science = hybrid_ao_psf.PsfInterpolator.evaluate
+    evaluate_science = hybrid_ao_psf.ScienceHoPsfInterpolator.evaluate
 
     def observe_science(provider, **coordinates):
         science_positions.append((coordinates["x"], coordinates["y"]))
         return evaluate_science(provider, **coordinates)
 
-    monkeypatch.setattr(hybrid_ao_psf.PsfInterpolator, "evaluate", observe_science)
+    monkeypatch.setattr(hybrid_ao_psf.ScienceHoPsfInterpolator, "evaluate", observe_science)
     evaluations = []
-    evaluate = hybrid_ao_psf.PsfMetricInterpolator.evaluate
+    evaluate = hybrid_ao_psf.NgsHoPsfMetricInterpolator.evaluate
 
     def count_evaluations(provider, **coordinates):
         evaluations.append(provider)
         return evaluate(provider, **coordinates)
 
-    monkeypatch.setattr(hybrid_ao_psf.PsfMetricInterpolator, "evaluate", count_evaluations)
+    monkeypatch.setattr(hybrid_ao_psf.NgsHoPsfMetricInterpolator, "evaluate", count_evaluations)
     options = _options()
     sim.prepare_runtime_options([(0, options)])
     context = sim.create(0, options)

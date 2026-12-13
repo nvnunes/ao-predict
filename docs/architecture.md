@@ -479,7 +479,9 @@ Each simulation class loads its own state through `load_simulation_payload()`.
 `ConfigBackedSimulation` retains the saved text, and
 `TiptopConfigBackedSimulation` retains the parsed INI for setup and option defaults. The Hybrid adapter passes that INI and the requested precision
 to Hybrid’s configuration loader, then asks its factory to construct the model.
-The adapter retains the new model once the parent settings bind successfully.
+Downstream adapters can override `_load_model()` to supply their own artifact
+readers using the resolved configuration and runtime cache. The adapter retains
+the new model once the parent settings bind successfully.
 Downstream instrument adapters can wrap the science provider or set a MASTSEL
 correction in `_customize_model()` when the simulation payload loads. AO Predict supplies the setup's effective zeropoint on observations whose model accepts it.
 The AO Predict base adapter alone calls `hybrid_ao_psf.simulate()` once per

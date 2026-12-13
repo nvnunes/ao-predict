@@ -283,7 +283,7 @@ class HybridSimulation(TiptopConfigBackedSimulation):
             cache = self._cache_settings.create_cache()
             if self._cache_settings.cleanup_path is not None and isinstance(cache, DiskCache):
                 disk_cache_to_clear = cache
-        model = load_model(configuration, cache=cache)
+        model = self._load_model(configuration, cache=cache)
         model = self._customize_model(model, simulation_payload)
         if not isinstance(model, BaseModel):
             raise TypeError("_customize_model() must return a Hybrid model.")
@@ -305,6 +305,17 @@ class HybridSimulation(TiptopConfigBackedSimulation):
         return load_model_configuration(
             ini, ho_model=payload.get(self.KEY_HO_MODEL, "interpolated"), lo_model=lo_model, dtype=dtype,
         )
+
+    def _load_model(
+        self, configuration: HybridConfiguration, *, cache: RamCache | None,
+    ) -> BaseModel:
+        """Construct a Hybrid model from the resolved configuration and runtime cache.
+
+        Override to use instrument-owned artifact readers. Return a model at
+        the configured precision. AO Predict binds the model after customization
+        and payload validation.
+        """
+        return load_model(configuration, cache=cache)
 
     def _customize_model(self, model: BaseModel, simulation_payload: Mapping[str, Any]) -> BaseModel:
         """Return the newly constructed model with any instrument-specific adjustments.
